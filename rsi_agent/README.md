@@ -361,7 +361,20 @@ python -m rsi_agent.runtime_health runs/graph --check
 
 队列的 eligible、backoff、quarantined 三项互斥，合计为 total；eligible 仅表示可进入轮询，不代表进程锁可用。expired 是独立维度，可能与退避或隔离重叠。预算统计包括已完成工作流的累计额度，unfinished_at_limit 单独指出未完成图到达上限的数量；最后一个在途工具也可能刚好用满额度，因此该数值本身不触发告警。Token 和成本只统计已有账本中的已知值，同时报告覆盖率；缺失记录或未知值不会作为零计入，空集合的覆盖率为 null。
 
---check 在存在隔离图或已过期未完成图时返回 1，报告正常生成返回 0，数据库不存在或不可读取返回 2。历史任务失败以状态计数呈现，不直接视为当前告警。该检查只观察持久化运行状态；没有 Worker 心跳证据时，worker_liveness 明确为 unknown，不能代替进程存活、依赖服务连通性或独立业务成功率评测。活跃执行时间不包含停机等待，端到端延迟和验证器误判率仍使用带独立标签的 runtime_metrics/runtime_export 评测链路。
+--check 在存在隔离图、已过期未完成图，或已有 Worker 注册记录且可轮询队列没有新鲜心跳时返回 1，报告正常生成且没有这些条件时返回 0，数据库不存在或不可读取返回 2。历史任务失败以状态计数呈现，不直接视为当前告警。该检查只观察持久化运行状态；没有 Worker 心跳记录时，worker_liveness 明确为 unknown，不能代替进程存活、依赖服务连通性或独立业务成功率评测。活跃执行时间不包含停机等待，端到端延迟和验证器误判率仍使用带独立标签的 runtime_metrics/runtime_export 评测链路。
+
+### Worker 心跳证据
+
+```bash
+python -m rsi_agent.workflow_worker runs/graph --heartbeat-interval 5 --heartbeat-ttl 15
+python -m rsi_agent.runtime_health runs/graph --check
+```
+
+持续运行模式和 CLI --once 为每次运行生成独立 Worker ID，记录进程号、启动时间、心跳时间、过期时间及正常退出时间。独立线程使用独立 SQLite 连接更新心跳，长任务与空闲轮询期间均持续运行。默认间隔 5 秒、TTL 15 秒，TTL 必须至少为间隔的两倍；线程通过 Event 等待，正常退出时会停止并回收线程。SIGTERM/SIGINT 沿用优雅收尾，完成后记录 stopped；控制器异常退出记录 error；突然杀进程不会伪造退出确认，留下的记录随 TTL 过期。
+
+健康报告的 workers 汇总 fresh、stale、stopped 和 clock_anomalies，worker_liveness 对应 recent_heartbeat、stale_heartbeat、no_active_records、clock_anomaly 或 unknown。心跳时间晚于报告时间会归入时钟异常，避免回拨后的未来时间戳被当作新鲜证据。只要存在新鲜心跳，历史过期实例不会单独触发缺少心跳告警。只读查询和 --faults/--release 不注册心跳；嵌入式直接调用 tick 也不注册，可自行使用 WorkerPresence 上下文。
+
+心跳只证明某线程近期成功写入数据库，不证明图持续进展、工具正常或任务成功。数据库竞争可能使记录过期，独立心跳线程也可能在控制器卡住时继续更新；人工 run 或旧版本 Worker 不发送这类心跳。该机制不参与任务所有权、不释放文件锁，也不据此强行接管工作流。心跳写入失败会保留旧时间并重试，退出记录写入失败会报告存储错误；使用墙上时钟，部署仍需系统时间与进程管理。
 
 ### 一致性修复
 
