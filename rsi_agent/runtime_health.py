@@ -66,14 +66,29 @@ def _snapshot(db, now):
         issues.append({"kind": "quarantined_workflows", "count": queue["quarantined"]})
     if queue and queue["expired"]:
         issues.append({"kind": "expired_unfinished_workflows", "count": queue["expired"]})
+    workers = None
+    liveness = "unknown"
+    if "workflow_workers" in tables:
+        workers = dict(db.execute(
+            "SELECT count(*) AS total,"
+            "coalesce(sum(CASE WHEN stopped_at IS NOT NULL THEN 1 ELSE 0 END),0) AS stopped,"
+            "coalesce(sum(CASE WHEN stopped_at IS NULL AND heartbeat_at>:now THEN 1 ELSE 0 END),0) AS clock_anomalies,"
+            "coalesce(sum(CASE WHEN stopped_at IS NULL AND heartbeat_at<=:now AND expires_at>:now "
+            "THEN 1 ELSE 0 END),0) AS fresh,"
+            "coalesce(sum(CASE WHEN stopped_at IS NULL AND heartbeat_at<=:now AND expires_at<=:now "
+            "THEN 1 ELSE 0 END),0) AS stale FROM workflow_workers", {"now": now}).fetchone())
+        liveness = ("recent_heartbeat" if workers["fresh"] else "clock_anomaly" if workers["clock_anomalies"]
+                    else "stale_heartbeat" if workers["stale"] else "no_active_records" if workers["total"] else "unknown")
+        if queue and queue["eligible"] and workers["total"] and not workers["fresh"]:
+            issues.append({"kind": "no_recent_worker_heartbeat", "count": queue["eligible"]})
     return {"kind": "agent_runtime_health", "observed_at": now,
-            "scope": "persisted_runtime_state", "worker_liveness": "unknown",
+            "scope": "persisted_runtime_state", "worker_liveness": liveness, "workers": workers,
             "attention_required": bool(issues), "issues": issues,
             "tasks": {**totals, "states": states}, "usage": usage,
             "workflows": {"available": "workflows" in tables, "states": workflow_states,
                           "queue": queue, "budgets": budgets},
             "capabilities": {name: name in tables for name in
-                             ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets")}}
+                             ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers")}}
 
 
 def inspect(root):

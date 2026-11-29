@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .durable import Runtime, canonical
 from .workflows import Workflows
+from .worker_presence import WorkerPresence
 
 
 QUEUED = ("pending", "running", "incomplete", "cancelling", "timing_out")
@@ -183,15 +184,20 @@ class WorkflowWorker:
                 busy.append(key)
         return {"kind": "workflow_worker_cycle", "workflows": results, "busy": busy, "errors": errors}
 
-    def serve(self, *, stop_event, poll_interval=0.5, on_cycle=None, **options):
+    def serve(self, *, stop_event, poll_interval=0.5, on_cycle=None,
+              heartbeat_interval=5, heartbeat_ttl=15, **options):
         if (type(poll_interval) not in (int, float) or not math.isfinite(poll_interval)
                 or poll_interval <= 0):
             raise ValueError("Poll interval must be finite and positive")
-        while not stop_event.is_set():
-            result = self.tick(stop_event=stop_event, **options)
-            if on_cycle is not None:
-                on_cycle(result)
-            stop_event.wait(poll_interval)
+        presence = WorkerPresence(self.workflows.runtime.root, interval=heartbeat_interval, ttl=heartbeat_ttl)
+        if stop_event.is_set():
+            return
+        with presence:
+            while not stop_event.is_set():
+                result = self.tick(stop_event=stop_event, **options)
+                if on_cycle is not None:
+                    on_cycle(result)
+                stop_event.wait(poll_interval)
 
 
 def main():
@@ -206,6 +212,8 @@ def main():
     parser.add_argument("--retry-base", type=float)
     parser.add_argument("--retry-max", type=float)
     parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--heartbeat-interval", type=float, default=5)
+    parser.add_argument("--heartbeat-ttl", type=float, default=15)
     parser.add_argument("--max-workflows", type=int, default=10)
     parser.add_argument("--node-workers", type=int, default=2)
     parser.add_argument("--max-attempts", type=int, default=3)
@@ -230,12 +238,14 @@ def main():
         elif args.release:
             report(worker.release(args.release, reason=args.reason))
         elif args.once:
-            result = worker.tick(stop_event=stop, **options)
+            with WorkerPresence(runtime.root, interval=args.heartbeat_interval, ttl=args.heartbeat_ttl):
+                result = worker.tick(stop_event=stop, **options)
             report(result)
             if result["errors"] or any(row["state"] in {"failed", "timed_out"} for row in result["workflows"]):
                 raise SystemExit(1)
         else:
-            worker.serve(stop_event=stop, poll_interval=args.poll_interval, on_cycle=report, **options)
+            worker.serve(stop_event=stop, poll_interval=args.poll_interval, on_cycle=report,
+                         heartbeat_interval=args.heartbeat_interval, heartbeat_ttl=args.heartbeat_ttl, **options)
     finally:
         if runtime is not None:
             runtime.close()
