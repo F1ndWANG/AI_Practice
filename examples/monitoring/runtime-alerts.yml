@@ -1,0 +1,17 @@
+groups:
+  - name: agent-runtime
+    rules:
+      - alert: AgentRuntimeAttentionRequired
+        expr: agent_runtime_attention_required == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent runtime persisted state requires attention"
+      - alert: AgentRuntimeSnapshotStale
+        expr: time() - agent_runtime_snapshot_timestamp_seconds > 120
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent runtime metrics snapshot has not been refreshed"

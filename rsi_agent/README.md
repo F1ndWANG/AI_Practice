@@ -363,6 +363,28 @@ python -m rsi_agent.runtime_health runs/graph --check
 
 --check 在存在隔离图、已过期未完成图，或已有 Worker 注册记录且可轮询队列没有新鲜心跳时返回 1，报告正常生成且没有这些条件时返回 0，数据库不存在或不可读取返回 2。历史任务失败以状态计数呈现，不直接视为当前告警。该检查只观察持久化运行状态；没有 Worker 心跳记录时，worker_liveness 明确为 unknown，不能代替进程存活、依赖服务连通性或独立业务成功率评测。活跃执行时间不包含停机等待，端到端延迟和验证器误判率仍使用带独立标签的 runtime_metrics/runtime_export 评测链路。
 
+### Prometheus 指标接入
+
+```bash
+python -m rsi_agent.runtime_health runs/graph --format prometheus
+```
+
+输出使用 Prometheus 文本格式，包含任务状态、队列、预算、心跳、用量覆盖率及健康告警，全部来自同一个只读快照。不需要额外 Python 依赖，JSON 仍是默认格式。固定状态标签避免按任务 ID、源文本或异常详情生成指标。已知的零值正常输出，未知用量和缺失的可选模块不生成样本；capability 指标用于判断可选表是否存在。指标均为 gauge，因为数据库恢复、清理可能使累计值下降。
+
+可通过已有的 node_exporter textfile collector 定期收集。以下命令在已配置的 collector 目录中原子替换指标文件，仅在成功生成时更新（定时频率建议 30 秒）：
+
+```bash
+collector=/var/lib/node_exporter/textfile_collector
+tmp=$(mktemp "$collector/agent_runtime.XXXXXX")
+if python -m rsi_agent.runtime_health runs/graph --format prometheus > "$tmp"; then
+  mv "$tmp" "$collector/agent_runtime.prom"
+else
+  rm -f "$tmp"
+fi
+```
+
+此导出命令不要附加 --check，以免存在业务告警时阻止新快照发布。监控规则示例见 examples/monitoring/runtime-alerts.yml，包括健康告警和快照过期告警；需按部署的采集频率调整阈值，并通过现有监控配置监测采集目标缺失。这里提供文本输出与规则示例，不启动网络指标服务，也不声明已部署 Prometheus。
+
 ### Worker 心跳证据
 
 ```bash
