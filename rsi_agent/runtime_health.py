@@ -111,12 +111,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--check", action="store_true", help="Exit 1 when persisted state needs attention")
+    parser.add_argument("--format", choices=("json", "prometheus"), default="json")
     args = parser.parse_args()
     try:
         report = inspect(args.root)
     except (ValueError, OSError, sqlite3.Error) as error:
         parser.exit(2, f"Runtime inspection failed: {error}\n")
-    print(json.dumps(report, indent=2, allow_nan=False))
+    if args.format == "prometheus":
+        from .health_metrics import render
+        print(render(report), end="")
+    else:
+        print(json.dumps(report, indent=2, allow_nan=False))
     if args.check and report["attention_required"]:
         raise SystemExit(1)
 
