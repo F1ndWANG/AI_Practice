@@ -47,8 +47,20 @@ def render(report):
     ):
         if values is not None:
             buckets(name, "Persisted snapshot: " + name + ".", "kind", values, allowed)
+    progress = workflows.get("progress")
+    issue_kinds = ISSUES
+    if progress is not None:
+        buckets("workflow_progress", "Coverage of progress observations for eligible running workflows.", "kind",
+                progress, ("eligible_running", "measured", "clock_anomalies", "missing_evidence"))
+        scalar("workflow_max_idle_seconds", "Longest observed gap since durable graph progress.",
+               progress["max_idle_seconds"])
+        scalar("workflow_stall_after_seconds", "Configured no-progress alert threshold.",
+               progress["stall_after_seconds"])
+        if progress["stall_after_seconds"] is not None:
+            issue_kinds += ("stalled_workflows",)
     buckets("issues", "Current persisted health issues.", "kind",
-            {item["kind"]: item["count"] for item in report["issues"]}, ISSUES)
+            {item["kind"]: item["count"] for item in report["issues"]}, issue_kinds)
     buckets("capability", "Optional persisted schema available.", "name", report["capabilities"],
-            ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers"))
+            ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers",
+             "workflow_starts"))
     return "\n".join(lines) + "\n"

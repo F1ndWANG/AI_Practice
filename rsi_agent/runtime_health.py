@@ -4,8 +4,10 @@ import argparse
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import time
 
+from .workflow_progress import summarize_progress
 from .workflow_worker import QUEUED
 
 QUEUED_SQL = "(" + ",".join("'" + state + "'" for state in QUEUED) + ")"
@@ -16,8 +18,11 @@ def _counts(db, table):
     return {row[0]: row[1] for row in db.execute(f"SELECT state,count(*) FROM {table} GROUP BY state")}
 
 
-def _snapshot(db, now):
+def _snapshot(db, stall_after_seconds):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    # Pin the WAL read snapshot before observing the clock so that concurrent
+    # commits cannot appear to be in the future simply because inspection began.
+    now = time.time()
     if "tasks" not in tables:
         raise ValueError("Database is not an initialized durable runtime")
     states = _counts(db, "tasks")
@@ -61,7 +66,10 @@ def _snapshot(db, now):
                 f"coalesce(sum(CASE WHEN w.state IN {QUEUED_SQL} "
                 "AND b.calls>=b.max_calls THEN 1 ELSE 0 END),0) AS unfinished_at_limit "
                 "FROM workflow_budgets b JOIN workflows w ON w.id=b.workflow_id").fetchone())
+    progress = summarize_progress(db, tables, now, stall_after_seconds)
     issues = []
+    if progress and progress["stalled"]:
+        issues.append({"kind": "stalled_workflows", "count": progress["stalled"]})
     if queue and queue["quarantined"]:
         issues.append({"kind": "quarantined_workflows", "count": queue["quarantined"]})
     if queue and queue["expired"]:
@@ -86,12 +94,16 @@ def _snapshot(db, now):
             "attention_required": bool(issues), "issues": issues,
             "tasks": {**totals, "states": states}, "usage": usage,
             "workflows": {"available": "workflows" in tables, "states": workflow_states,
-                          "queue": queue, "budgets": budgets},
+                          "queue": queue, "budgets": budgets, "progress": progress},
             "capabilities": {name: name in tables for name in
-                             ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers")}}
+                             ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers",
+                              "workflow_starts")}}
 
 
-def inspect(root):
+def inspect(root, *, stall_after_seconds=None):
+    if stall_after_seconds is not None and (
+            type(stall_after_seconds) not in (int, float) or not 0 < stall_after_seconds <= sys.float_info.max):
+        raise ValueError("stall_after_seconds must be a finite positive number of seconds")
     path = Path(root).resolve() / "runtime.sqlite"
     if not path.is_file():
         raise ValueError("Runtime database does not exist")
@@ -102,7 +114,7 @@ def inspect(root):
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        return _snapshot(db, time.time())
+        return _snapshot(db, stall_after_seconds)
     finally:
         db.close()
 
@@ -112,9 +124,11 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--check", action="store_true", help="Exit 1 when persisted state needs attention")
     parser.add_argument("--format", choices=("json", "prometheus"), default="json")
+    parser.add_argument("--stall-after-seconds", type=float, metavar="SECONDS",
+                        help="Flag eligible running workflows with no committed progress for at least SECONDS")
     args = parser.parse_args()
     try:
-        report = inspect(args.root)
+        report = inspect(args.root, stall_after_seconds=args.stall_after_seconds)
     except (ValueError, OSError, sqlite3.Error) as error:
         parser.exit(2, f"Runtime inspection failed: {error}\n")
     if args.format == "prometheus":
