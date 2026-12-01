@@ -73,6 +73,9 @@ class Runtime:
                 calls INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS workflow_budget_tasks (
                 task_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS workflow_node_admissions (
+                workflow_id TEXT NOT NULL, node_id TEXT NOT NULL, observed_at REAL NOT NULL,
+                event_cursor INTEGER NOT NULL, PRIMARY KEY(workflow_id,node_id));
             CREATE TABLE IF NOT EXISTS workflow_deadlines (
                 workflow_id TEXT PRIMARY KEY, deadline_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks (
@@ -218,6 +221,11 @@ class Runtime:
                 self.db.execute(
                     "UPDATE workflow_nodes SET task_id=?,state='running',error=NULL "
                     "WHERE workflow_id=? AND node_id=?", (task_id, *workflow))
+                # An existing task may already have checkpoints when it is bound.
+                # Keep the first observation and only count later commits for this node.
+                self.db.execute(
+                    "INSERT OR IGNORE INTO workflow_node_admissions(workflow_id,node_id,observed_at,event_cursor) "
+                    "SELECT ?,?,?,coalesce(max(seq),0) FROM events", (*workflow, time.time()))
             if usage is not None:
                 ledger = (usage.get("tokens"), usage.get("cost"), canonical(usage["evidence"]))
                 old_usage = self.db.execute(

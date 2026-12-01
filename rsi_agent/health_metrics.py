@@ -47,20 +47,24 @@ def render(report):
     ):
         if values is not None:
             buckets(name, "Persisted snapshot: " + name + ".", "kind", values, allowed)
-    progress = workflows.get("progress")
     issue_kinds = ISSUES
-    if progress is not None:
-        buckets("workflow_progress", "Coverage of progress observations for eligible running workflows.", "kind",
-                progress, ("eligible_running", "measured", "clock_anomalies", "missing_evidence"))
-        scalar("workflow_max_idle_seconds", "Longest observed gap since durable graph progress.",
-               progress["max_idle_seconds"])
-        scalar("workflow_stall_after_seconds", "Configured no-progress alert threshold.",
-               progress["stall_after_seconds"])
-        if progress["stall_after_seconds"] is not None:
-            issue_kinds += ("stalled_workflows",)
+    for key, prefix, eligible, issue in (
+        ("progress", "workflow", "eligible_running", "stalled_workflows"),
+        ("node_progress", "workflow_node", "eligible_nodes", "stalled_workflow_nodes"),
+    ):
+        progress = workflows.get(key)
+        if progress is not None:
+            buckets(prefix + "_progress", "Coverage of durable progress observations.", "kind",
+                    progress, (eligible, "measured", "clock_anomalies", "missing_evidence"))
+            scalar(prefix + "_max_idle_seconds", "Longest observed gap since durable progress.",
+                   progress["max_idle_seconds"])
+            scalar(prefix + "_stall_after_seconds", "Configured no-progress alert threshold.",
+                   progress["stall_after_seconds"])
+            if progress["stall_after_seconds"] is not None:
+                issue_kinds += (issue,)
     buckets("issues", "Current persisted health issues.", "kind",
             {item["kind"]: item["count"] for item in report["issues"]}, issue_kinds)
     buckets("capability", "Optional persisted schema available.", "name", report["capabilities"],
             ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers",
-             "workflow_starts"))
+             "workflow_starts", "workflow_node_admissions"))
     return "\n".join(lines) + "\n"

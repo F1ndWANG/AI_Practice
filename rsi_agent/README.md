@@ -361,7 +361,7 @@ python -m rsi_agent.runtime_health runs/graph --check
 
 队列的 eligible、backoff、quarantined 三项互斥，合计为 total；eligible 仅表示可进入轮询，不代表进程锁可用。expired 是独立维度，可能与退避或隔离重叠。预算统计包括已完成工作流的累计额度，unfinished_at_limit 单独指出未完成图到达上限的数量；最后一个在途工具也可能刚好用满额度，因此该数值本身不触发告警。Token 和成本只统计已有账本中的已知值，同时报告覆盖率；缺失记录或未知值不会作为零计入，空集合的覆盖率为 null。
 
-`--check` 在存在隔离图、已过期未完成图、有可轮询工作且已登记的 Worker 均无新鲜心跳，或触发下述工作流停滞阈值时返回 1。正常返回 0，参数无效或数据库不可读取返回 2。历史任务失败单独计数。没有 Worker 心跳记录时，`worker_liveness` 为 `unknown`。活跃执行时间不包含停机等待，端到端延迟和验证器误判率使用带独立标签的 runtime_metrics/runtime_export 评测链路。
+`--check` 在存在隔离图、已过期未完成图、有可轮询工作且已登记的 Worker 均无新鲜心跳，或触发工作流或节点停滞阈值时返回 1。正常返回 0，参数无效或数据库不可读取返回 2。历史任务失败单独计数。没有 Worker 心跳记录时，`worker_liveness` 为 `unknown`。活跃执行时间不包含停机等待，端到端延迟和验证器误判率使用带独立标签的 runtime_metrics/runtime_export 评测链路。
 
 ### 工作流进展
 
@@ -371,7 +371,19 @@ python -m rsi_agent.runtime_health runs/graph --check --stall-after-seconds 120
 
 即使 Worker 仍有心跳，工具或验证器也可能长时间没有产生新结果。首次调度将启动时间与工作流的 `running` 状态一起提交。此后，任一节点提交工具检查点、或由验证器给出通过或拒绝的持久化结论，都会刷新整张图的进展时间。重试、重复调度、工具启动和心跳均沿用上一次进展时间。旧数据库缺少启动记录时，从已绑定节点的首次提交计时。
 
-`workflows.progress` 统计具备调度资格的运行中工作流，暂处退避、隔离或已过截止时间的图单独由队列报告。JSON 给出可测数量、缺失证据数量、时间戳异常数量和最长无进展秒数。指定阈值后，已知时长达到阈值即计入 `stalled`，并列出等待最久的 5 张图及各自最后一条证据。省略阈值时仍可查询时长，`stalled` 为 `null`。检测按整张图计算，其他并行节点持续提交时，单个慢节点可能一直处于等待。阈值应覆盖业务中正常的最长检查点间隔，触发后由操作者判断是否干预。
+`workflows.progress` 统计具备调度资格的运行中工作流，暂处退避、隔离或已过截止时间的图单独由队列报告。JSON 给出可测数量、缺失证据数量、时间戳异常数量和最长无进展秒数。指定阈值后，已知时长达到阈值即计入 `stalled`，并列出等待最久的 5 张图及各自最后一条证据。省略阈值时仍可查询时长，`stalled` 为 `null`。整张图的计时由最近取得进展的节点刷新。
+
+### 并行节点的停滞检测
+
+```bash
+python -m rsi_agent.runtime_health runs/graph --check --node-stall-after-seconds 60 --stall-after-seconds 120
+```
+
+两个阈值可以单独使用。例如一个分支停在验证阶段，另一个分支刚完成，节点阈值可以单独触发。查看 `workflows.node_progress.oldest_stalled` 可定位等待最久的 5 个节点，包含工作流 ID、节点 ID、任务阶段、已提交步数和最后进展时间。`stalled` 统计全部达到节点阈值的节点。一次工具执行或验证本身可能耗时较长，阈值应覆盖业务中正常的检查点间隔。
+
+节点在成功绑定任务时开始计时，此后只由该任务在绑定后提交的检查点刷新。重复绑定和重试沿用原来的计时起点。任务一旦进入终态，就退出节点统计。尚在等待依赖或并发名额、还未绑定任务的节点也排除在外。已绑定且处于 `pending`、`running` 或 `verifying` 的任务纳入统计，工作流须同时具备上述调度资格。
+
+历史绑定缺少计时起点时计入 `missing_evidence`。升级后的执行器首次重新确认绑定时，会在事务中记录观测时间与当前事件序号。这样，复用已有任务时只会计入此后提交的检查点。时间戳落在未来或新检查点早于绑定观测时间时计入 `clock_anomalies`。健康查询使用只读连接，图和节点共享同一份快照。
 
 ### Prometheus 指标接入
 
@@ -380,6 +392,8 @@ python -m rsi_agent.runtime_health runs/graph --format prometheus
 ```
 
 在采集命令上加 `--stall-after-seconds 120` 即可将同一阈值接入现有健康告警。用 `agent_runtime_issues{kind="stalled_workflows"}` 查看触发数量，用 `agent_runtime_workflow_max_idle_seconds` 查看最长已知间隔。两者均为聚合指标，具体工作流 ID 在 JSON 报告中查询。
+
+采集命令支持独立的节点阈值 `--node-stall-after-seconds`。`agent_runtime_issues{kind="stalled_workflow_nodes"}` 给出触发数量，`agent_runtime_workflow_node_max_idle_seconds` 给出最长已知间隔，`agent_runtime_workflow_node_progress{kind="missing_evidence"}` 给出缺少进展证据的节点数。工作流和节点 ID 仅在 JSON 明细中显示。
 
 输出使用 Prometheus 文本格式，包含任务状态、队列、预算、心跳、用量覆盖率及健康告警，全部来自同一个只读快照。不需要额外 Python 依赖，JSON 仍是默认格式。固定状态标签避免按任务 ID、源文本或异常详情生成指标。已知的零值正常输出，未知用量和缺失的可选模块不生成样本；capability 指标用于判断可选表是否存在。指标均为 gauge，因为数据库恢复、清理可能使累计值下降。
 
