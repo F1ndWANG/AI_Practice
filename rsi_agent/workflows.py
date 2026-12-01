@@ -25,6 +25,9 @@ class Workflows:
         runtime.db.executescript("""
             CREATE TABLE IF NOT EXISTS workflows (
                 id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS workflows_state_id ON workflows(state,id);
+            CREATE TABLE IF NOT EXISTS workflow_starts (
+                workflow_id TEXT PRIMARY KEY, started_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS workflow_controls (
                 workflow_id TEXT PRIMARY KEY, cancel_requested INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS workflow_nodes (
@@ -269,6 +272,13 @@ class Workflows:
                         row["state"], row["error"] = "error", str(error)
                     visited.add(node_id)
             with self.runtime.db:
+                # Both writes commit together. A repeat dispatch must never restart
+                # the no-progress clock, even if the first node has not been bound.
+                self.runtime.db.execute(
+                    "INSERT OR IGNORE INTO workflow_starts(workflow_id,started_at) "
+                    "SELECT w.id,? FROM workflows w JOIN workflow_controls c ON c.workflow_id=w.id "
+                    "WHERE w.id=? AND w.state='pending' AND c.cancel_requested=0",
+                    (time.time(), workflow_id))
                 self.runtime.db.execute(
                     "UPDATE workflows SET state='running' WHERE id=? AND id IN "
                     "(SELECT workflow_id FROM workflow_controls WHERE cancel_requested=0)", (workflow_id,))

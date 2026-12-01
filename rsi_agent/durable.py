@@ -83,6 +83,7 @@ class Runtime:
             CREATE TABLE IF NOT EXISTS events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, timestamp REAL,
                 kind TEXT, payload TEXT);
+            CREATE INDEX IF NOT EXISTS events_task_kind ON events(task_id,kind);
             CREATE TABLE IF NOT EXISTS task_controls (
                 task_id TEXT PRIMARY KEY, cancel_requested INTEGER NOT NULL DEFAULT 0,
                 deadline_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
