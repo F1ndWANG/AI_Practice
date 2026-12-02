@@ -48,6 +48,8 @@ def render(report):
         if values is not None:
             buckets(name, "Persisted snapshot: " + name + ".", "kind", values, allowed)
     issue_kinds = ISSUES
+    if report.get("external_effects") is not None:
+        issue_kinds += ("unconfirmed_stopped_effects",)
     for key, prefix, eligible, issue in (
         ("progress", "workflow", "eligible_running", "stalled_workflows"),
         ("node_progress", "workflow_node", "eligible_nodes", "stalled_workflow_nodes"),
@@ -66,5 +68,5 @@ def render(report):
             {item["kind"]: item["count"] for item in report["issues"]}, issue_kinds)
     buckets("capability", "Optional persisted schema available.", "name", report["capabilities"],
             ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers",
-             "workflow_starts", "workflow_node_admissions"))
+             "workflow_starts", "workflow_node_admissions", "external_effects"))
     return "\n".join(lines) + "\n"

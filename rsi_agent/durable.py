@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .governance import GovernedMemory, verify
@@ -40,6 +40,24 @@ TRANSITIONS = {
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def validate_task_id(key):
+    if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError("Invalid task ID")
+
+
+@contextmanager
+def read_snapshot(root):
+    """Open one read-only view without initializing the runtime or migrating its schema."""
+    path = Path(root).resolve() / "runtime.sqlite"
+    if not path.is_file():
+        raise ValueError("Runtime database does not exist")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        yield db
 
 
 class Runtime:
@@ -95,6 +113,18 @@ class Runtime:
                 task_id TEXT PRIMARY KEY, tokens INTEGER, cost REAL, evidence TEXT);
             CREATE TABLE IF NOT EXISTS checkpoints (
                 task_id TEXT, step INTEGER, manifest TEXT, PRIMARY KEY(task_id,step));
+            CREATE TABLE IF NOT EXISTS external_effects (
+                task_id TEXT, step INTEGER, operation TEXT UNIQUE, request_sha256 TEXT,
+                state TEXT, receipt TEXT, PRIMARY KEY(task_id,step));
+            CREATE INDEX IF NOT EXISTS external_effects_unconfirmed ON external_effects(task_id,step)
+                WHERE state IN ('intent','uncertain');
+            CREATE TABLE IF NOT EXISTS external_effect_targets (
+                operation TEXT PRIMARY KEY, url TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS external_receipt_checks (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, operation TEXT NOT NULL, observed_at REAL NOT NULL,
+                task_state TEXT NOT NULL, effect_state TEXT NOT NULL, outcome TEXT NOT NULL,
+                reason TEXT, receipt_sha256 TEXT, traceparent TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS receipt_checks_operation ON external_receipt_checks(operation);
         """)
         legacy = self.root / "concurrency.json"
         if legacy.is_file():
@@ -328,8 +358,7 @@ class Runtime:
     def run(self, key, *, interrupt_after=None, max_attempts=None):
         if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
             raise ValueError("Attempt limit must be a positive integer")
-        if len(key) != 64 or any(character not in "0123456789abcdef" for character in key):
-            raise ValueError("Invalid task ID")
+        validate_task_id(key)
         with self.task_lock(key):
             row = self.db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone()
             if row is None:
@@ -547,7 +576,27 @@ def main():
     events.add_argument("task_id")
     resume = sub.add_parser("resume")
     resume.add_argument("task_id")
+    receipt = sub.add_parser("reconcile", help="Check a recorded external operation without resuming the task")
+    receipt.add_argument("task_id")
+    receipt.add_argument("--step", required=True, type=int, help="Zero-based external step from task status")
+    receipt.add_argument("--history", action="store_true", help="Show the last 100 operator observations")
     args = parser.parse_args()
+    if args.action == "reconcile":
+        from .receipt_reconciliation import history, reconcile
+        try:
+            if args.history:
+                result = history(args.root, args.task_id, args.step)
+            else:
+                if not (args.root / "runtime.sqlite").is_file():
+                    raise ValueError("Runtime database does not exist")
+                with closing(Runtime(args.root)) as runtime:
+                    result = reconcile(runtime, args.task_id, args.step)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+            parser.exit(2, f"Receipt check failed: {error}\n")
+        print(json.dumps(result, indent=2))
+        if not args.history and result["outcome"] != "confirmed":
+            raise SystemExit(1)
+        return
     permissions = ({"tools": args.allow_tool, "origins": args.allow_origin}
                    if args.action == "init" else None)
     runtime = Runtime(args.root, permissions=permissions)

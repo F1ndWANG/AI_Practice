@@ -17,6 +17,10 @@ class GatewayError(RuntimeError):
     pass
 
 
+class ReceiptConflict(ValueError):
+    """The service explicitly rejected the operation key or request digest."""
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -48,7 +52,7 @@ def run_gateway(payload, mode, context, deadline, check):
     message = {**payload, "mode": mode, "traceparent": context, "timeout": remaining}
     if mode == "lookup":
         # A receipt reader only needs the key and digest, including during a rolling upgrade.
-        del message["body"]
+        message.pop("body", None)
     try:
         reply = json_process("rsi_agent.external_effects", message, remaining, check=check)
     except RuntimeError as error:
@@ -56,7 +60,7 @@ def run_gateway(payload, mode, context, deadline, check):
     if mode == "lookup" and reply == {"source": "absent"}:
         return None
     if reply == {"source": "conflict"}:
-        raise ValueError("External service rejected the operation key or request")
+        raise ReceiptConflict("External service rejected the operation key or request")
     if isinstance(reply, dict) and "idempotency_key" in reply:  # older gateway response
         source = "get" if mode == "lookup" else "legacy_gateway"
         return source, checked_receipt(reply, payload["operation"], payload["digest"])
@@ -66,28 +70,49 @@ def run_gateway(payload, mode, context, deadline, check):
     return reply["source"], checked_receipt(reply.get("receipt"), payload["operation"], payload["digest"])
 
 
-def execute(runtime, task_id, index, request, limits, check=None):
-    url = request["url"].rstrip("/")
+def check_origin(runtime, url):
     if origin(url) not in {origin(value) for value in runtime.permissions["origins"]}:
         raise ValueError("External service origin is not permitted")
+
+
+def operation_key(task_id, index):
+    return hashlib.sha256(f"{task_id}:{index}".encode()).hexdigest()
+
+
+def prepare_request(runtime, task_id, index, request, limits):
+    if not isinstance(request, dict) or set(request) != {"url", "payload"} or not isinstance(request["url"], str):
+        raise ValueError("External request requires a URL and a payload")
+    url = request["url"].rstrip("/")
+    check_origin(runtime, url)
     body = encode(request["payload"])
     if len(body) > limits["file_bytes"]:
         raise ValueError("External request exceeds byte budget")
-    digest = hashlib.sha256(body).hexdigest()
-    operation = hashlib.sha256(f"{task_id}:{index}".encode()).hexdigest()
+    operation = operation_key(task_id, index)
+    return {"url": url + "/" + operation, "body": body.decode(), "operation": operation,
+            "digest": hashlib.sha256(body).hexdigest(), "timeout": limits["timeout_seconds"],
+            "max_bytes": limits["file_bytes"]}
+
+
+def bind_target(db, operation, url):
+    """Pin the destination inside the caller's transaction, including for older intents."""
+    inserted = db.execute("INSERT OR IGNORE INTO external_effect_targets(operation,url) VALUES (?,?)", (operation, url))
+    if not inserted.rowcount:
+        old = db.execute("SELECT url FROM external_effect_targets WHERE operation=?", (operation,)).fetchone()
+        if old[0] != url:
+            raise ValueError("External operation destination changed")
+
+
+def execute(runtime, task_id, index, request, limits, check=None):
+    payload = prepare_request(runtime, task_id, index, request, limits)
+    operation, digest = payload["operation"], payload["digest"]
     details = {"step": index, "operation": operation}
-    payload = {"url": url + "/" + operation, "body": body.decode(), "operation": operation,
-               "digest": digest, "timeout": limits["timeout_seconds"], "max_bytes": limits["file_bytes"]}
     deadline = time.monotonic() + limits["timeout_seconds"]
-    runtime.db.execute("""CREATE TABLE IF NOT EXISTS external_effects (
-        task_id TEXT, step INTEGER, operation TEXT UNIQUE, request_sha256 TEXT,
-        state TEXT, receipt TEXT, PRIMARY KEY(task_id,step))""")
-    runtime.db.commit()
     with runtime.db:
         runtime.db.execute("BEGIN IMMEDIATE")
         runtime.guard(task_id)
         old = runtime.db.execute(
             "SELECT * FROM external_effects WHERE task_id=? AND step=?", (task_id, index)).fetchone()
+        bind_target(runtime.db, operation, payload["url"])
         if old is None:
             remaining_time(deadline, limits["timeout_seconds"])
             seq = runtime.reserve_tool_call(task_id, index, "http_write", limits["max_calls"])

@@ -80,6 +80,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_runtime_completion.py -v
       - name: Verify external receipt recovery after process death
         run: python -m unittest discover -s tests -p test_external_receipt_recovery.py -v
+      - name: Reconcile external receipts after cancellation and deadline expiry
+        run: python -m unittest discover -s tests -p test_receipt_reconciliation.py -v
       - name: Verify actual container quotas and limited host mounts
         env:
           AGENT_DOCKER_TESTS: '1'
