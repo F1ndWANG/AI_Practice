@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import time
 
+from .durable import read_snapshot
 from .workflow_progress import summarize_node_progress, summarize_progress
 from .workflow_worker import QUEUED
 
@@ -16,6 +17,17 @@ QUEUED_SQL = "(" + ",".join("'" + state + "'" for state in QUEUED) + ")"
 def _counts(db, table):
     # Table names are internal constants, never CLI input.
     return {row[0]: row[1] for row in db.execute(f"SELECT state,count(*) FROM {table} GROUP BY state")}
+
+
+def _external_effects(db, tables):
+    if "external_effects" not in tables:
+        return None
+    stopped = (" FROM external_effects e JOIN tasks t ON t.id=e.task_id "
+               "WHERE e.state IN ('intent','uncertain') AND t.state IN ('cancelled','timed_out')")
+    count = db.execute("SELECT count(*)" + stopped).fetchone()[0]
+    rows = db.execute("SELECT e.task_id,e.step,t.state AS task_state,e.state AS effect_state" + stopped +
+                      " ORDER BY e.task_id,e.step LIMIT 5")
+    return {"unconfirmed_stopped": count, "sample": [dict(row) for row in rows]}
 
 
 def _snapshot(db, stall_after_seconds, node_stall_after_seconds):
@@ -68,7 +80,10 @@ def _snapshot(db, stall_after_seconds, node_stall_after_seconds):
                 "FROM workflow_budgets b JOIN workflows w ON w.id=b.workflow_id").fetchone())
     progress = summarize_progress(db, tables, now, stall_after_seconds)
     node_progress = summarize_node_progress(db, tables, now, node_stall_after_seconds)
+    effects = _external_effects(db, tables)
     issues = []
+    if effects and effects["unconfirmed_stopped"]:
+        issues.append({"kind": "unconfirmed_stopped_effects", "count": effects["unconfirmed_stopped"]})
     if progress and progress["stalled"]:
         issues.append({"kind": "stalled_workflows", "count": progress["stalled"]})
     if node_progress and node_progress["stalled"]:
@@ -95,12 +110,12 @@ def _snapshot(db, stall_after_seconds, node_stall_after_seconds):
     return {"kind": "agent_runtime_health", "observed_at": now,
             "scope": "persisted_runtime_state", "worker_liveness": liveness, "workers": workers,
             "attention_required": bool(issues), "issues": issues,
-            "tasks": {**totals, "states": states}, "usage": usage,
+            "tasks": {**totals, "states": states}, "usage": usage, "external_effects": effects,
             "workflows": {"available": "workflows" in tables, "states": workflow_states,
                           "queue": queue, "budgets": budgets, "progress": progress, "node_progress": node_progress},
             "capabilities": {name: name in tables for name in
                              ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers",
-                              "workflow_starts", "workflow_node_admissions")}}
+                              "workflow_starts", "workflow_node_admissions", "external_effects")}}
 
 
 def inspect(root, *, stall_after_seconds=None, node_stall_after_seconds=None):
@@ -109,19 +124,8 @@ def inspect(root, *, stall_after_seconds=None, node_stall_after_seconds=None):
         if threshold is not None and (type(threshold) not in (int, float)
                                       or not 0 < threshold <= sys.float_info.max):
             raise ValueError(f"{name} must be a finite positive number of seconds")
-    path = Path(root).resolve() / "runtime.sqlite"
-    if not path.is_file():
-        raise ValueError("Runtime database does not exist")
-    # Do not instantiate Runtime/Workflows/Worker: inspection must not create
-    # schema, bind worker policy or advance a task/queue state.
-    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
-    db.row_factory = sqlite3.Row
-    try:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
+    with read_snapshot(root) as db:
         return _snapshot(db, stall_after_seconds, node_stall_after_seconds)
-    finally:
-        db.close()
 
 
 def main():

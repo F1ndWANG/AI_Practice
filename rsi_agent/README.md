@@ -238,6 +238,30 @@ python -m rsi_agent.durable runs/external submit examples/runtime_external_task.
 
 参考服务绑定本机地址，不包含生产认证功能。连接其他业务系统时，需要该系统真正实现上述事务、幂等与查询协议。普通网页点击或任意 HTTP API 的副作用无法凭客户端检查点获得同等保障。网关只访问操作者允许的 origin，拒绝跳转，限制请求、响应大小，并通过可终止的子进程执行 HTTP 请求。data 验证器可用 expected_fields 检查回执中的业务结果。
 
+### 核对已取消或超时任务的外部写入
+
+任务可能在服务端提交写入后、客户端收到响应前进入 `cancelled` 或 `timed_out`。先从健康报告取出待核对的任务 ID 和步骤号，或查看任务的 `external_operations`。步骤从 0 开始。
+
+```bash
+python -m rsi_agent.runtime_health runs/external --check
+python -m rsi_agent.durable runs/external status TASK_ID
+python -m rsi_agent.durable runs/external reconcile TASK_ID --step 0
+python -m rsi_agent.durable runs/external reconcile TASK_ID --step 0 --history
+```
+
+每次核对向原服务地址发送一次 GET，携带原操作键与请求摘要。执行进程占用任务锁、根目录并发槽已满、工具或服务地址缺少权限时，命令在发出请求前退出。核对使用该步骤的单次超时与响应字节上限，任务总时限已过或写入额度用尽后仍可查询。新任务在登记写入意图时固定查询地址。旧任务使用提交输入或带 SHA-256 校验的历史步骤输入恢复地址。
+
+| 查询结果 | 本地记录 |
+| --- | --- |
+| `confirmed` | 服务返回与操作键和请求摘要匹配的成功回执。回执和本次核对记录在同一事务中提交。 |
+| `not_found` | HTTP 404 表示查询时尚未看到回执。保留已有证据，可稍后再次查询。 |
+| `inconclusive` | 超时、服务不可用或回执不满足协议。本次记录包含原因。 |
+| `conflict` | 服务明确返回冲突，或新回执与已有确认记录矛盾。保留原始确认回执以供核查。 |
+
+核对记录独立保存，任务终态、检查点、执行次数、工具额度与端到端耗时都沿用原执行记录。`--history` 以只读方式打开本地数据库，按记录序号倒序列出最近 100 次核对，包括核对时间、观察结果、回执摘要和可与服务端日志对照的 `traceparent`。确认成功或读取历史的退出码为 0，未找到、无法判断或冲突为 1，参数、权限、并发或本地存储错误为 2。
+
+健康报告的 `external_effects.unconfirmed_stopped` 给出已取消或超时任务中仍处于 `intent` 或 `uncertain` 的操作数，`sample` 最多列出五个任务及步骤供定位。Prometheus 的 `agent_runtime_issues{kind="unconfirmed_stopped_effects"}` 提供相同计数。
+
 ### 动态网页验证
 
 安装浏览器依赖：
@@ -289,7 +313,7 @@ python -m rsi_agent.durable runs/queue cancel TASK_ID
 
 enqueue 只提交固定配方任务，submit 仍提交后立即执行。status 提供当前状态、已提交检查点、总步骤数、工具调用数、执行尝试数、截止时间、取消请求和外部操作回执状态，省略任务原始输入。运行中的取消先写 cancel_requested，由执行进程确认后进入 cancelled；排队、失败或中断任务可以直接取消。重复取消和重复读取终态不会重新执行任务。
 
-工具、独立测试、受控 HTTP 网关及浏览器子进程在等待期间检查取消与总预算。取消时终止子进程组，Docker 任务还会删除登记的容器。cancelled 与 timed_out 为终态；需要重新执行时创建新的任务键。取消不能撤销已经在外部服务生效的业务操作，status 中的 external_operations 和事件日志可用于核对 intent、uncertain、confirmed。
+工具、独立测试、受控 HTTP 网关及浏览器子进程在等待期间检查取消与总预算。取消时终止子进程组，Docker 任务还会删除登记的容器。`cancelled` 与 `timed_out` 为终态。服务端可能已经完成业务写入，可从 `status` 的 `external_operations` 取步骤号，用 `reconcile` 查询回执。需要重新执行业务时创建新的任务键。
 
 新任务的 limits.total_seconds 默认 300 秒，提交时将绝对截止时间保存到 SQLite，包含排队、重试等待和中断停机时间，恢复不会重置。它覆盖任务提交后的运行阶段；模型规划请求仍由规划器自己的请求超时控制。单工具 timeout_seconds 独立生效。旧版任务缺少总预算记录时保留原有行为。
 
@@ -379,7 +403,7 @@ python -m rsi_agent.runtime_health runs/graph --check
 
 队列的 eligible、backoff、quarantined 三项互斥，合计为 total；eligible 仅表示可进入轮询，不代表进程锁可用。expired 是独立维度，可能与退避或隔离重叠。预算统计包括已完成工作流的累计额度，unfinished_at_limit 单独指出未完成图到达上限的数量；最后一个在途工具也可能刚好用满额度，因此该数值本身不触发告警。Token 和成本只统计已有账本中的已知值，同时报告覆盖率；缺失记录或未知值不会作为零计入，空集合的覆盖率为 null。
 
-`--check` 在存在隔离图、已过期未完成图、有可轮询工作且已登记的 Worker 均无新鲜心跳，或触发工作流或节点停滞阈值时返回 1。正常返回 0，参数无效或数据库不可读取返回 2。历史任务失败单独计数。没有 Worker 心跳记录时，`worker_liveness` 为 `unknown`。活跃执行时间不包含停机等待，端到端延迟和验证器误判率使用带独立标签的 runtime_metrics/runtime_export 评测链路。
+`--check` 在存在隔离图、已过期未完成图、可轮询工作缺少已登记 Worker 的新鲜心跳、工作流或节点停滞超限，或已取消、超时任务仍有未确认的外部操作时返回 1。正常返回 0，参数无效或数据库不可读取返回 2。历史任务失败单独计数。没有 Worker 心跳记录时，`worker_liveness` 为 `unknown`。活跃执行时间不包含停机等待，端到端延迟和验证器误判率使用带独立标签的 runtime_metrics/runtime_export 评测链路。
 
 ### 工作流进展
 
