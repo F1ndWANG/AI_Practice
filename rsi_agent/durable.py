@@ -17,8 +17,10 @@ from pathlib import Path
 
 from .governance import GovernedMemory, verify
 from .runtime import TOOLS as LOCAL_TOOLS
-from .external_effects import execute as execute_external, GatewayError
+from .external_effects import execute as execute_external, GatewayError, ReceiptConflict
 from .execution_control import (TaskCancelled, TaskDeadlineExceeded, ToolCapacityError, wait_process)
+from .receipt_evidence import (OPEN_CONFLICT, OpenReceiptConflict, add_source_to_legacy_checks,
+                               require_clear_dependencies, require_clear_receipts, resolved_execution_failure)
 
 from .live_verifier import origin
 from .sandbox_worker import isolate, container_image, remove_container
@@ -94,6 +96,10 @@ class Runtime:
             CREATE TABLE IF NOT EXISTS workflow_node_admissions (
                 workflow_id TEXT NOT NULL, node_id TEXT NOT NULL, observed_at REAL NOT NULL,
                 event_cursor INTEGER NOT NULL, PRIMARY KEY(workflow_id,node_id));
+            CREATE TABLE IF NOT EXISTS workflow_dependency_index (workflow_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS workflow_dependency_edges (
+                workflow_id TEXT NOT NULL, node_id TEXT NOT NULL, parent_id TEXT NOT NULL,
+                PRIMARY KEY(workflow_id,node_id,parent_id));
             CREATE TABLE IF NOT EXISTS workflow_deadlines (
                 workflow_id TEXT PRIMARY KEY, deadline_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks (
@@ -123,9 +129,13 @@ class Runtime:
             CREATE TABLE IF NOT EXISTS external_receipt_checks (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, operation TEXT NOT NULL, observed_at REAL NOT NULL,
                 task_state TEXT NOT NULL, effect_state TEXT NOT NULL, outcome TEXT NOT NULL,
-                reason TEXT, receipt_sha256 TEXT, traceparent TEXT NOT NULL);
+                reason TEXT, receipt_sha256 TEXT, traceparent TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'operator');
             CREATE INDEX IF NOT EXISTS receipt_checks_operation ON external_receipt_checks(operation);
+            CREATE INDEX IF NOT EXISTS receipt_checks_decisive ON external_receipt_checks(operation,seq DESC,outcome)
+                WHERE outcome IN ('confirmed','conflict');
+            CREATE INDEX IF NOT EXISTS receipt_checks_conflict ON external_receipt_checks(seq) WHERE outcome='conflict';
         """)
+        add_source_to_legacy_checks(self.db)
         legacy = self.root / "concurrency.json"
         if legacy.is_file():
             self.db.execute("INSERT OR IGNORE INTO runtime_settings VALUES ('concurrency',?)",
@@ -218,6 +228,7 @@ class Runtime:
                     "SELECT deadline_at FROM workflow_deadlines WHERE workflow_id=?", (workflow[0],)).fetchone()
                 if deadline and time.time() >= deadline[0]:
                     raise TaskDeadlineExceeded("Workflow total wall-time budget exhausted")
+                require_clear_dependencies(self.db, *workflow)
                 self.db.execute("INSERT OR IGNORE INTO workflow_budget_tasks VALUES (?,?)",
                                 (task_id, workflow[0]))
                 owner = self.db.execute(
@@ -315,8 +326,14 @@ class Runtime:
             result["total_steps"] = len(json.loads(result.pop("spec"))["recipe"])
             result["external_operations"] = (
                 [dict(effect) for effect in self.db.execute(
-                    "SELECT step,operation,state FROM external_effects WHERE task_id=? ORDER BY step",
+                    "SELECT e.step,e.operation,e.state,c.seq AS open_conflict_check_id FROM external_effects e LEFT JOIN "
+                    + OPEN_CONFLICT + " WHERE e.task_id=? ORDER BY e.step",
                     (result["id"],))] if has_effects else [])
+            if result["state"] == "failed" and result["external_operations"]:
+                if any(op["open_conflict_check_id"] is not None for op in result["external_operations"]):
+                    result["retryable"] = 0
+                elif not result["retryable"] and resolved_execution_failure(self.db, result["id"]):
+                    result["retryable"] = 1
             return result
         if key is None:
             return [public(row) for row in self.db.execute(query + " ORDER BY t.rowid")]
@@ -383,9 +400,18 @@ class Runtime:
                 if current == "cancelled":
                     return dict(self.db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone())
                 self.db.execute("INSERT OR IGNORE INTO task_controls(task_id) VALUES (?)", (key,))
-                attempts = self.db.execute(
-                    "SELECT attempts FROM task_controls WHERE task_id=?", (key,)).fetchone()[0]
-                if max_attempts is not None and attempts >= max_attempts:
+                control = self.db.execute("SELECT * FROM task_controls WHERE task_id=?", (key,)).fetchone()
+                expired = control["deadline_at"] is not None and time.time() >= control["deadline_at"]
+                if not control["cancel_requested"] and not expired:
+                    require_clear_receipts(self.db, key)
+                    owner = self.db.execute("SELECT workflow_id FROM workflow_budget_tasks WHERE task_id=?", (key,)).fetchone()
+                    if owner:
+                        node = self.db.execute("SELECT node_id FROM workflow_nodes WHERE workflow_id=? AND task_id=?",
+                                               (owner["workflow_id"], key)).fetchone()
+                        if node is None:
+                            raise ValueError("Workflow task binding is missing")
+                        require_clear_dependencies(self.db, owner["workflow_id"], node["node_id"])
+                if max_attempts is not None and control["attempts"] >= max_attempts:
                     return dict(self.db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone())
                 self.db.execute("UPDATE task_controls SET attempts=attempts+1 WHERE task_id=?", (key,))
                 if current == "running":
@@ -410,8 +436,10 @@ class Runtime:
                     self.db.execute("UPDATE task_controls SET retryable=? WHERE task_id=?",
                                     (int(retryable), key))
                     self.db.execute("UPDATE tasks SET error=? WHERE id=?", (str(error), key))
-                    self.event(key, "error", {"message": str(error), "type": type(error).__name__,
-                                              "retryable": retryable})
+                    details = {"message": str(error), "type": type(error).__name__, "retryable": retryable}
+                    if isinstance(error, ReceiptConflict) and error.check_id is not None:
+                        details["receipt_check_id"] = error.check_id
+                    self.event(key, "error", details)
             finally:
                 with self.db:
                     self.db.execute("UPDATE tasks SET seconds=seconds+? WHERE id=?",
@@ -419,6 +447,7 @@ class Runtime:
             return dict(self.db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone())
 
     def check_checkpoint(self, key, root, step):
+        require_clear_receipts(self.db, key)
         record = self.db.execute("SELECT manifest FROM checkpoints WHERE task_id=? AND step=?",
                                  (key, step)).fetchone()
         folder = root / f"checkpoint-{step}"
@@ -579,7 +608,7 @@ def main():
     receipt = sub.add_parser("reconcile", help="Check a recorded external operation without resuming the task")
     receipt.add_argument("task_id")
     receipt.add_argument("--step", required=True, type=int, help="Zero-based external step from task status")
-    receipt.add_argument("--history", action="store_true", help="Show the last 100 operator observations")
+    receipt.add_argument("--history", action="store_true", help="Show the open conflict and the last 100 observations")
     args = parser.parse_args()
     if args.action == "reconcile":
         from .receipt_reconciliation import history, reconcile
@@ -641,6 +670,8 @@ def main():
         print(json.dumps(result, indent=2))
         if result["state"] != "succeeded":
             raise SystemExit(1)
+    except OpenReceiptConflict as error:
+        parser.exit(1, f"{error}\n")
     finally:
         runtime.close()
 

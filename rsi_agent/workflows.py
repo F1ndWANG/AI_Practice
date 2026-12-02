@@ -14,6 +14,7 @@ from .durable import Runtime, TOOLS, DEFAULTS, VERIFIERS, canonical
 from .governance import artifact
 from .task_worker import run_one
 from .execution_control import TaskCancelled, TaskDeadlineExceeded
+from .receipt_evidence import OpenReceiptConflict, dependency_ids
 
 
 FAILED = {"failed", "rejected", "cancelled", "timed_out", "error", "blocked"}
@@ -33,6 +34,7 @@ class Workflows:
             CREATE TABLE IF NOT EXISTS workflow_nodes (
                 workflow_id TEXT, node_id TEXT, task_id TEXT, state TEXT,
                 error TEXT, PRIMARY KEY(workflow_id,node_id));
+            CREATE INDEX IF NOT EXISTS workflow_nodes_task ON workflow_nodes(workflow_id,task_id) WHERE task_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS workflow_dispatch (
                 workflow_id TEXT PRIMARY KEY,last_visit INTEGER NOT NULL);
         """)
@@ -215,6 +217,8 @@ class Workflows:
             state, error = "cancelled", str(problem)
         except TaskDeadlineExceeded as problem:
             state, error = "timed_out", str(problem)
+        except OpenReceiptConflict as problem:
+            state, error = "blocked", str(problem)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as problem:
             state, error = "error", str(problem)
         finally:
@@ -259,8 +263,7 @@ class Workflows:
             plan = json.loads(self.runtime.db.execute(
                 "SELECT plan FROM workflows WHERE id=?", (workflow_id,)).fetchone()[0])
             nodes = {node["id"]: node for node in plan["nodes"]}
-            dependencies = {key: set(node.get("depends_on", [])) |
-                            {item["node"] for item in node.get("inputs", [])} for key, node in nodes.items()}
+            dependencies = {key: dependency_ids(node) for key, node in nodes.items()}
             completed = {row["node_id"]: row for row in status["nodes"]}
             visited = set()
             # Revalidate completed checkpoints before reusing any graph output.
@@ -268,6 +271,8 @@ class Workflows:
                 if row["state"] == "succeeded":
                     try:
                         self.runtime.run(row["task_id"])
+                    except OpenReceiptConflict as error:
+                        row["state"], row["error"] = "blocked", str(error)
                     except (OSError, ValueError, RuntimeError) as error:
                         row["state"], row["error"] = "error", str(error)
                     visited.add(node_id)
@@ -302,12 +307,13 @@ class Workflows:
                                         break
                                     job = pool.submit(self.execute_node, workflow_id, nodes[key], source, max_attempts)
                                     active[job] = key
-                                except (OSError, ValueError) as error:
-                                    completed[key]["state"], completed[key]["error"] = "error", str(error)
+                                except (OSError, ValueError, OpenReceiptConflict) as error:
+                                    state = "blocked" if isinstance(error, OpenReceiptConflict) else "error"
+                                    completed[key]["state"], completed[key]["error"] = state, str(error)
                                     with self.runtime.db:
                                         self.runtime.db.execute(
-                                            "UPDATE workflow_nodes SET state='error',error=? "
-                                            "WHERE workflow_id=? AND node_id=?", (str(error), workflow_id, key))
+                                            "UPDATE workflow_nodes SET state=?,error=? "
+                                            "WHERE workflow_id=? AND node_id=?", (state, str(error), workflow_id, key))
                         if not active:
                             remaining = any(key not in visited and all(
                                 completed[parent]["state"] == "succeeded" for parent in dependencies[key])
