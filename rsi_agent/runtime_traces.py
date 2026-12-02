@@ -47,24 +47,36 @@ def build(runtime, task):
 
     attempt = None
     tool = None
+    lookup = None
     verification = None
     for event in events:
         data, timestamp = json.loads(event["payload"]), event["timestamp"]
+        end_state = data["to"] if event["kind"] == "state" and data["to"] in TERMINAL | {"interrupted"} else None
         if event["kind"] == "state" and data["to"] == "running":
             attempt = (event["seq"], timestamp)
         elif event["kind"] == "tool_started":
             tool = (event["seq"], timestamp, data["tool"], data["step"])
-        if tool and (event["kind"] == "checkpoint" or
-                     event["kind"] == "state" and data["to"] in TERMINAL | {"interrupted"}):
-            outcome = "succeeded" if event["kind"] == "checkpoint" else data["to"]
+        elif event["kind"] == "external_lookup_started":
+            lookup = (event["seq"], timestamp, data["step"])
+        if lookup:
+            result = {"external_confirmed": "found", "external_lookup_absent": "absent",
+                      "external_uncertain": "error"}.get(event["kind"], end_state)
+            if result:
+                parent = identifiers(key, f"attempt:{attempt[0]}")[1] if attempt else root_span
+                span(f"lookup:{lookup[0]}", "agent.external.receipt_lookup", lookup[1], timestamp, parent,
+                     {"agent.step": lookup[2], "agent.lookup.result": result},
+                     "succeeded" if result in {"found", "absent"} else result)
+                lookup = None
+        if tool and (event["kind"] == "checkpoint" or end_state):
+            outcome = "succeeded" if event["kind"] == "checkpoint" else end_state
             parent = identifiers(key, f"attempt:{attempt[0]}")[1] if attempt else root_span
             span(f"tool:{tool[0]}", "agent.tool." + tool[2], tool[1], timestamp, parent,
                  {"agent.step": tool[3], "agent.timing": "observed_event_bounds"}, outcome)
             tool = None
         if event["kind"] == "state" and data["to"] == "verifying":
             verification = (event["seq"], timestamp)
-        if event["kind"] == "state" and data["to"] in TERMINAL | {"interrupted"}:
-            outcome = data["to"]
+        if end_state:
+            outcome = end_state
             if verification:
                 parent = identifiers(key, f"attempt:{attempt[0]}")[1] if attempt else root_span
                 span(f"verification:{verification[0]}", "agent.verification",
