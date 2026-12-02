@@ -106,8 +106,9 @@ class Runtime:
         self.db.close()
 
     def event(self, key, kind, payload):
-        self.db.execute("INSERT INTO events(task_id,timestamp,kind,payload) VALUES (?,?,?,?)",
-                        (key, time.time(), kind, canonical(payload)))
+        cursor = self.db.execute("INSERT INTO events(task_id,timestamp,kind,payload) VALUES (?,?,?,?)",
+                                 (key, time.time(), kind, canonical(payload)))
+        return cursor.lastrowid
 
     def transition(self, key, state):
         current = self.db.execute("SELECT state FROM tasks WHERE id=?", (key,)).fetchone()["state"]
@@ -396,6 +397,23 @@ class Runtime:
             raise ValueError("Checkpoint content changed")
         return folder
 
+    def reserve_tool_call(self, key, index, tool, max_calls):
+        """Charge a tool attempt and record its start inside the caller's write transaction."""
+        self.guard(key)
+        charged = self.db.execute("UPDATE tasks SET calls=calls+1 WHERE id=? AND calls<?", (key, max_calls))
+        if charged.rowcount != 1:
+            raise RuntimeError("Tool call budget exhausted")
+        budget = self.db.execute(
+            "SELECT b.workflow_id FROM workflow_budgets b JOIN workflow_budget_tasks a "
+            "ON a.workflow_id=b.workflow_id WHERE a.task_id=?", (key,)).fetchone()
+        if budget is not None:
+            charged = self.db.execute(
+                "UPDATE workflow_budgets SET calls=calls+1 WHERE workflow_id=? AND calls<max_calls",
+                (budget["workflow_id"],))
+            if charged.rowcount != 1:
+                raise RuntimeError("Workflow tool call budget exhausted")
+        return self.event(key, "tool_started", {"step": index, "tool": tool})
+
     def execute_steps(self, key, root, row, spec, interrupt_after):
         limits = {**DEFAULTS, **spec["limits"]}
         if "container_image_id" in spec:
@@ -428,28 +446,14 @@ class Runtime:
             if "tool_commands" in spec and list(TOOLS[tool]) != spec["tool_commands"][tool]:
                 raise ValueError("Registered tool implementation changed since submission")
             with self.tool_slot(limits["concurrency"]):
-                with self.db:
-                    self.db.execute("BEGIN IMMEDIATE")
-                    self.guard(key)
-                    calls = self.db.execute("SELECT calls FROM tasks WHERE id=?", (key,)).fetchone()[0]
-                    if calls >= limits["max_calls"]:
-                        raise RuntimeError("Tool call budget exhausted")
-                    budget = self.db.execute(
-                        "SELECT b.workflow_id FROM workflow_budgets b JOIN workflow_budget_tasks a "
-                        "ON a.workflow_id=b.workflow_id WHERE a.task_id=?", (key,)).fetchone()
-                    if budget is not None:
-                        reserved = self.db.execute(
-                            "UPDATE workflow_budgets SET calls=calls+1 WHERE workflow_id=? AND calls<max_calls",
-                            (budget["workflow_id"],))
-                        if reserved.rowcount != 1:
-                            raise RuntimeError("Workflow tool call budget exhausted")
-                    self.db.execute("UPDATE tasks SET calls=calls+1 WHERE id=?", (key,))
-                    self.event(key, "tool_started", {"step": index, "tool": tool})
                 if tool == "http_write":
                     receipt = execute_external(self, key, index,
                                                json.loads((staging / "input.txt").read_text()), limits, lambda: self.guard(key))
                     (staging / "output.txt").write_text(canonical(receipt) + "\n")
                 else:
+                    with self.db:
+                        self.db.execute("BEGIN IMMEDIATE")
+                        self.reserve_tool_call(key, index, tool, limits["max_calls"])
                     command = [sys.executable, "-I", str(Path(__file__).with_name("sandbox_worker.py")),
                                canonical(limits), *TOOLS[tool]]
                     command = isolate(command, staging, limits["isolation"], limits)

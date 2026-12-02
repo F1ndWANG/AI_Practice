@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import subprocess
 import sys
+import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -27,6 +29,43 @@ def response_json(opener, request, timeout, max_bytes):
         return json.loads(raw)
 
 
+def checked_receipt(receipt, operation, digest):
+    if (not isinstance(receipt, dict) or receipt.get("idempotency_key") != operation
+            or receipt.get("request_sha256") != digest or receipt.get("status") != "succeeded"):
+        raise ValueError("External operation has no matching, successful service receipt")
+    return receipt
+
+
+def remaining_time(deadline, timeout):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("http_write", timeout)
+    return remaining
+
+
+def run_gateway(payload, mode, context, deadline, check):
+    remaining = remaining_time(deadline, payload["timeout"])
+    message = {**payload, "mode": mode, "traceparent": context, "timeout": remaining}
+    if mode == "lookup":
+        # A receipt reader only needs the key and digest, including during a rolling upgrade.
+        del message["body"]
+    try:
+        reply = json_process("rsi_agent.external_effects", message, remaining, check=check)
+    except RuntimeError as error:
+        raise GatewayError(str(error)) from error
+    if mode == "lookup" and reply == {"source": "absent"}:
+        return None
+    if reply == {"source": "conflict"}:
+        raise ValueError("External service rejected the operation key or request")
+    if isinstance(reply, dict) and "idempotency_key" in reply:  # older gateway response
+        source = "get" if mode == "lookup" else "legacy_gateway"
+        return source, checked_receipt(reply, payload["operation"], payload["digest"])
+    allowed_sources = {"apply": ("get", "put"), "lookup": ("get",), "write": ("put",)}
+    if not isinstance(reply, dict) or reply.get("source") not in allowed_sources[mode]:
+        raise ValueError("Invalid external service response")
+    return reply["source"], checked_receipt(reply.get("receipt"), payload["operation"], payload["digest"])
+
+
 def execute(runtime, task_id, index, request, limits, check=None):
     url = request["url"].rstrip("/")
     if origin(url) not in {origin(value) for value in runtime.permissions["origins"]}:
@@ -36,69 +75,104 @@ def execute(runtime, task_id, index, request, limits, check=None):
         raise ValueError("External request exceeds byte budget")
     digest = hashlib.sha256(body).hexdigest()
     operation = hashlib.sha256(f"{task_id}:{index}".encode()).hexdigest()
-    endpoint = url + "/" + operation
+    details = {"step": index, "operation": operation}
+    payload = {"url": url + "/" + operation, "body": body.decode(), "operation": operation,
+               "digest": digest, "timeout": limits["timeout_seconds"], "max_bytes": limits["file_bytes"]}
+    deadline = time.monotonic() + limits["timeout_seconds"]
     runtime.db.execute("""CREATE TABLE IF NOT EXISTS external_effects (
         task_id TEXT, step INTEGER, operation TEXT UNIQUE, request_sha256 TEXT,
         state TEXT, receipt TEXT, PRIMARY KEY(task_id,step))""")
     runtime.db.commit()
     with runtime.db:
+        runtime.db.execute("BEGIN IMMEDIATE")
+        runtime.guard(task_id)
         old = runtime.db.execute(
             "SELECT * FROM external_effects WHERE task_id=? AND step=?", (task_id, index)).fetchone()
-        if old and old["request_sha256"] != digest:
-            raise ValueError("External operation payload changed")
-        if old and old["state"] == "confirmed":
-            return json.loads(old["receipt"])
         if old is None:
+            remaining_time(deadline, limits["timeout_seconds"])
+            seq = runtime.reserve_tool_call(task_id, index, "http_write", limits["max_calls"])
             runtime.db.execute("INSERT INTO external_effects VALUES (?,?,?,?,'intent',NULL)",
                                (task_id, index, operation, digest))
-            runtime.event(task_id, "external_intent", {"step": index, "operation": operation,
-                                                      "request_sha256": digest})
+            runtime.event(task_id, "external_intent", {**details, "request_sha256": digest})
+            mode, span = "apply", f"tool:{seq}"
+        else:
+            if old["operation"] != operation or old["request_sha256"] != digest:
+                raise ValueError("External operation key or payload changed")
+            if old["state"] == "confirmed":
+                try:
+                    cached = json.loads(old["receipt"])
+                except (TypeError, ValueError) as error:
+                    raise ValueError("Invalid stored external receipt") from error
+                receipt = checked_receipt(cached, operation, digest)
+                runtime.event(task_id, "external_receipt_reused", details)
+                return receipt
+            if old["state"] not in {"intent", "uncertain"}:
+                raise ValueError("Unknown external operation state")
+            seq = runtime.event(task_id, "external_lookup_started", details)
+            mode, span = "lookup", f"lookup:{seq}"
     try:
-        event = runtime.db.execute(
-            "SELECT max(seq) FROM events WHERE task_id=? AND kind='tool_started'", (task_id,)).fetchone()[0]
-        context = traceparent(task_id, f"tool:{event}" if event is not None else "task")
-        payload = {"traceparent": context, "url": endpoint, "body": body.decode(), "operation": operation,
-                   "digest": digest, "timeout": limits["timeout_seconds"],
-                   "max_bytes": limits["file_bytes"]}
-        try:
-            receipt = json_process("rsi_agent.external_effects", payload,
-                                   limits["timeout_seconds"], check=check)
-        except RuntimeError as error:
-            raise GatewayError(str(error)) from error
-        if (not isinstance(receipt, dict) or receipt.get("idempotency_key") != operation
-                or receipt.get("request_sha256") != digest or receipt.get("status") != "succeeded"):
-            raise ValueError("External operation has no matching, successful service receipt")
+        result = run_gateway(payload, mode, traceparent(task_id, span), deadline, check)
+        if result is None:  # Only a GET with HTTP 404 reaches this branch.
+            with runtime.db:
+                runtime.event(task_id, "external_lookup_absent", details)
+            with runtime.db:
+                runtime.db.execute("BEGIN IMMEDIATE")
+                remaining_time(deadline, limits["timeout_seconds"])
+                seq = runtime.reserve_tool_call(task_id, index, "http_write", limits["max_calls"])
+            result = run_gateway(payload, "write", traceparent(task_id, f"tool:{seq}"), deadline, check)
+        source, receipt = result
+        with runtime.db:
+            runtime.db.execute(
+                "UPDATE external_effects SET state='confirmed',receipt=? WHERE task_id=? AND step=?",
+                (encode(receipt).decode(), task_id, index))
+            runtime.event(task_id, "external_confirmed", {**details, "source": source})
     except Exception:
         with runtime.db:
             runtime.db.execute("UPDATE external_effects SET state='uncertain' WHERE task_id=? AND step=?",
                                (task_id, index))
-            runtime.event(task_id, "external_uncertain", {"step": index, "operation": operation})
+            runtime.event(task_id, "external_uncertain", details)
         raise
-    with runtime.db:
-        runtime.db.execute(
-            "UPDATE external_effects SET state='confirmed',receipt=? WHERE task_id=? AND step=?",
-            (encode(receipt).decode(), task_id, index))
-        runtime.event(task_id, "external_confirmed", {"step": index, "operation": operation})
     return receipt
 
+
+def exchange(request):
+    mode = request["mode"]
+    if mode not in {"apply", "lookup", "write"}:
+        raise ValueError("Unknown external request mode")
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    headers = {"Idempotency-Key": request["operation"], "X-Request-SHA256": request["digest"],
+               "Content-Type": "application/json", "traceparent": request["traceparent"]}
+    if mode != "write":
+        try:
+            receipt = response_json(opener, Request(request["url"], headers=headers),
+                                    request["timeout"], request["max_bytes"])
+            return {"source": "get", "receipt": receipt}
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            error.close()
+            if mode == "lookup":
+                return {"source": "absent"}
+    receipt = response_json(
+        opener, Request(request["url"], data=request["body"].encode(), headers=headers, method="PUT"),
+        request["timeout"], request["max_bytes"])
+    return {"source": "put", "receipt": receipt}
 
 
 def main():
     request = json.load(sys.stdin)
-    opener = build_opener(ProxyHandler({}), NoRedirect())
-    headers = {"Idempotency-Key": request["operation"], "X-Request-SHA256": request["digest"],
-               "Content-Type": "application/json", "traceparent": request["traceparent"]}
+    legacy = "mode" not in request
     try:
-        receipt = response_json(opener, Request(request["url"], headers=headers),
-                                request["timeout"], request["max_bytes"])
+        # Older workers already reserved a write attempt and expect a bare receipt.
+        reply = exchange({"mode": "apply", **request})
+    except ValueError:
+        reply = {"source": "invalid"}
     except HTTPError as error:
-        if error.code != 404:
+        if error.code != 409:
             raise
         error.close()
-        receipt = response_json(
-            opener, Request(request["url"], data=request["body"].encode(), headers=headers, method="PUT"),
-            request["timeout"], request["max_bytes"])
-    print(json.dumps(receipt))
+        reply = {"source": "conflict"}
+    print(json.dumps(reply.get("receipt", reply) if legacy else reply))
 
 
 if __name__ == "__main__":

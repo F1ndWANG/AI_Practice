@@ -139,7 +139,7 @@ python -m rsi_agent.runtime_metrics runs/runtime-eval/records.jsonl
 
 submit 返回任务 ID。相同幂等键绑定同一份输入、配方、验证规则和资源策略，重复提交返回同一个任务。不同内容复用键会失败。任务状态为 pending → running → verifying → succeeded/rejected，执行错误进入 failed，中断可进入 interrupted，failed/interrupted 可恢复。进程锁阻止同任务并发执行，SQLite WAL 保存事件、步骤索引及文件哈希清单。工具开始前扣除调用预算，成功后先发布文件检查点，再在同一数据库事务提交索引与事件。若进程在文件发布后、事务提交前退出，会从上一已提交检查点重做该步骤。
 
-检查点覆盖任务工作目录，恢复时检查内容哈希。当前配方均为工作目录内可重放的文件变换。外部写入、支付或发消息等工具需自行提供服务端幂等协议与结果核对，才能注册为可重试操作。任务幂等键覆盖本地执行记录。失败调用仍计入预算，任务恢复不清零预算。
+检查点覆盖任务工作目录，恢复时检查内容哈希。本地文件变换可以从已提交的工作目录重放。`http_write` 通过服务端幂等键和操作回执恢复外部写入。任务和工作流的调用额度跨恢复累计，已获准的工具尝试即使失败也占用额度。
 
 ### 执行约束
 
@@ -203,7 +203,25 @@ CI 包含 Linux Bubblewrap 实机用例和本地 HTTP 服务状态变更用例�
 
 ### 外部写操作与不确定结果恢复
 
-新增 http_write 网关工具，使用服务端支持的幂等协议。每个任务步骤派生固定操作键，先持久化请求哈希与 intent，再查询服务端操作回执。不存在时才 PUT，同一个操作键只能绑定同一份请求。回执须包含匹配的 idempotency_key、request_sha256、status=succeeded。连接丢失或进程中断后，恢复先查服务端，再确认本地回执，最后提交文件检查点。
+`http_write` 为每个任务步骤派生固定操作键。首次尝试在同一个 SQLite 事务中预扣任务和工作流额度、记录工具启动、保存写入意图和请求哈希。事务提交后，网关查询服务端回执，收到 HTTP 404 才发出 PUT。成功回执须包含匹配的 `idempotency_key`、`request_sha256` 和 `status=succeeded`。
+
+进程在写入生效与文件检查点提交之间退出时，恢复行为取决于已有证据。
+
+| 恢复时的证据 | Runtime 的动作 | 新增工具调用计数 |
+| --- | --- | --- |
+| 本地已有匹配的成功回执 | 从回执重建输出，继续提交检查点和业务验证 | 0 |
+| 本地只有 `intent` 或 `uncertain`，GET 返回匹配的成功回执 | 保存回执并继续完成步骤 | 0 |
+| 服务端返回 HTTP 404 | 再次检查任务和工作流额度，获准后按原操作键发出一次 PUT | 获准时 1，额度耗尽时 0 |
+| 回执无效、请求摘要冲突或查询失败 | 保留错误记录，结束本次尝试 | 只读查询计 0 |
+
+每次恢复对已记录的操作最多执行一次只读查询。核对回执与可能的补写共用该步骤的超时窗口，并遵守并发、取消、任务截止时间和 Worker 的尝试次数限制。`tool_started` 表示本次工具尝试已计入额度，`external_lookup_started` 记录只读查询，`external_lookup_absent` 记录 HTTP 404。`external_confirmed` 事件的 `source` 字段注明回执来自 `get` 或 `put`，`external_receipt_reused` 表示使用本地回执。OpenTelemetry 中的 `agent.external.receipt_lookup` 单独记录核对结果。
+
+旧版本如果已将任务记为额度耗尽的失败，可用 `resume` 显式恢复，再查看事件记录。历史回执沿用原操作键。旧网关返回的回执缺少请求方式时，写入尝试的来源记为 `legacy_gateway`。
+
+```bash
+python -m rsi_agent.durable runs/external resume TASK_ID
+python -m rsi_agent.durable runs/external events TASK_ID
+```
 
 参考服务对计数器更新与回执记录执行同一个 SQLite 事务，提供可运行的非幂等业务操作示例。启动服务与提交任务分别在两个终端执行：
 

@@ -78,6 +78,8 @@ jobs:
           docker build -t ai-practice-runtime:local -f examples/runtime.Dockerfile examples
       - name: Verify external effects, rendered DOM and calibrated memory
         run: python -m unittest discover -s tests -p test_runtime_completion.py -v
+      - name: Verify external receipt recovery after process death
+        run: python -m unittest discover -s tests -p test_external_receipt_recovery.py -v
       - name: Verify actual container quotas and limited host mounts
         env:
           AGENT_DOCKER_TESTS: '1'
