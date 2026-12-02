@@ -15,9 +15,11 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_agent import effect_service, external_effects
+from rsi_agent import effect_service, external_effects, runtime_health
 from rsi_agent.durable import Runtime
+from rsi_agent.receipt_reconciliation import history, reconcile
 from rsi_agent.runtime_traces import build
+from rsi_agent.task_worker import drain
 from rsi_agent.workflows import Workflows
 
 
@@ -50,6 +52,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
         effect_service.initialize(self.receiver)
         self.requests = []
         self.get_override = None
+        self.put_override = None
         fixture = self
 
         class Service(effect_service.handler(self.receiver)):
@@ -62,7 +65,10 @@ class ReceiptRecoveryTests(unittest.TestCase):
 
             def do_PUT(self):
                 fixture.requests.append((self.command, self.headers["traceparent"]))
-                super().do_PUT()
+                if fixture.put_override is not None:
+                    self.reply(*fixture.put_override)
+                else:
+                    super().do_PUT()
 
         try:
             server = ThreadingHTTPServer(("127.0.0.1", 0), Service)
@@ -102,6 +108,180 @@ class ReceiptRecoveryTests(unittest.TestCase):
         with closing(sqlite3.connect(self.receiver)) as db:
             row = db.execute("SELECT value FROM counters WHERE name=?", (name,)).fetchone()
             return row[0] if row else 0
+
+    def changed_receipt(self, task, name):
+        original = json.loads(self.rt.db.execute(
+            "SELECT receipt FROM external_effects WHERE task_id=?", (task,)).fetchone()[0])
+        self.get_override = (200, {**original, "result": {"name": name, "value": 2}})
+        return reconcile(self.rt, task, 0)
+
+    def test_crashed_task_with_conflicting_cache_waits_for_positive_evidence(self):
+        graph = self.graph("cached")
+        task = self.crash(graph, "after_confirmation")
+        conflict = self.changed_receipt(task, "cached")
+        check_id = conflict["check_id"]
+        self.assertEqual(conflict["open_conflict_check_id"], check_id)
+        baseline = self.rt.status(task)
+        self.assertEqual(baseline["external_operations"][0]["open_conflict_check_id"], check_id)
+        for reply in ((404, {}), (503, {})):
+            self.get_override = reply
+            self.assertEqual(reconcile(self.rt, task, 0)["open_conflict_check_id"], check_id)
+        status = subprocess.run([sys.executable, "-m", "rsi_agent.runtime_health", str(self.root), "--check"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(status.returncode, 1, status.stderr)
+        summary = json.loads(status.stdout)
+        self.assertEqual(summary["issues"], [{"kind": "open_receipt_conflicts", "count": 1}])
+        self.assertEqual(summary["external_effects"]["conflicts"]["sample"][0]["check_id"], check_id)
+        self.requests.clear()
+        resume = subprocess.run([sys.executable, "-m", "rsi_agent.durable", str(self.root), "resume", task],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(resume.returncode, 1)
+        self.assertIn(f"step 0, check {check_id}", resume.stderr)
+        self.assertNotIn("Traceback", resume.stderr)
+        held = self.graphs.run(graph)
+        self.assertEqual(held["nodes"][0]["state"], "blocked")
+        self.assertEqual(self.rt.status(task), baseline)
+        self.assertEqual(self.requests, [])
+        # Draining the queue still executes an unrelated task.
+        self.get_override = None
+        other = self.rt.submit("other", json.dumps({"url": self.origin + "/operations",
+                               "payload": {"name": "other", "amount": 1}}), ["http_write"], [{"kind": "file"}])
+        drained = {item["id"]: item for item in drain(self.rt)["tasks"]}
+        self.assertEqual(drained[other]["state"], "succeeded")
+        self.assertIn(f"check {check_id}", drained[task]["blocked_reason"])
+        self.assertEqual(self.methods(), ["GET", "PUT"])
+        self.requests.clear()
+        self.assertIsNone(reconcile(self.rt, task, 0)["open_conflict_check_id"])
+        self.assertEqual(self.methods(), ["GET"])
+        self.requests.clear()
+        done = self.graphs.run(graph)
+        self.assertTrue(done["passed"])
+        self.assertEqual((done["tool_budget"]["used"], self.rt.status(task)["calls"], self.value("cached")), (1, 1, 1))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(runtime_health.inspect(self.root)["external_effects"]["conflicts"]["open"], 0)
+
+    def test_unresolved_execution_409_blocks_rewrite_and_confirmation_releases_worker(self):
+        graph = self.graph("write-conflict", 2, 2)
+        task = self.crash(graph, "before_gateway")
+        self.put_override = (409, {})
+        self.assertFalse(self.graphs.run(graph)["passed"])
+        self.assertEqual(self.methods(), ["GET", "PUT"])
+        failed = self.rt.status(task)
+        self.assertEqual((failed["retryable"], failed["calls"]), (0, 2))
+        conflict = history(self.root, task, 0)["open_conflict"]
+        self.assertEqual((conflict["source"], conflict["traceparent"]), ("execution", self.requests[1][1]))
+        self.assertEqual(conflict["reason"], "service_conflict")
+        self.put_override = None
+        self.requests.clear()
+        self.assertEqual(reconcile(self.rt, task, 0)["outcome"], "not_found")
+        self.assertFalse(self.graphs.run(graph)["passed"])
+        self.assertEqual(self.rt.status(task)["attempts"], failed["attempts"])
+        self.assertEqual(self.methods(), ["GET"])
+        self.assertEqual(self.value("write-conflict"), 0)
+        operation = external_effects.operation_key(task, 0)
+        effect_service.apply(self.receiver, operation, external_effects.encode({"name": "write-conflict", "amount": 1}))
+        self.assertIsNone(reconcile(self.rt, task, 0)["open_conflict_check_id"])
+        self.assertEqual(self.rt.status(task)["retryable"], 1)
+        self.requests.clear()
+        self.assertTrue(self.graphs.run(graph, max_attempts=3)["passed"])
+        self.assertEqual((self.methods(), self.value("write-conflict"), self.rt.status(task)["calls"]), ([], 1, 2))
+
+    def test_completed_parent_with_conflict_cannot_feed_pending_child(self):
+        nodes = [{"id": name, "source": json.dumps({"url": self.origin + "/operations",
+                  "payload": {"name": name, "amount": 1}}), "recipe": ["http_write"], "rules": [{"kind": "file"}]}
+                 for name in ("parent", "child")]
+        nodes[1]["depends_on"] = ["parent"]
+        graph = self.graphs.submit("dependent", {"nodes": nodes})
+        self.assertEqual(self.graphs.execute_node(graph, nodes[0], nodes[0]["source"], 3)[0], "succeeded")
+        task = self.graphs.status(graph)["nodes"][0]["task_id"]
+        self.changed_receipt(task, "parent")
+        self.requests.clear()
+        blocked = self.graphs.run(graph)
+        self.assertEqual([n["state"] for n in blocked["nodes"]], ["blocked", "blocked"])
+        self.assertIsNone(blocked["nodes"][1]["task_id"])
+        self.assertEqual(self.rt.status(task)["state"], "succeeded")
+        self.assertEqual(self.requests, [])
+        self.get_override = None
+        reconcile(self.rt, task, 0)
+        self.assertTrue(self.graphs.run(graph)["passed"])
+        self.assertEqual((self.value("parent"), self.value("child")), (1, 1))
+
+    def test_cancellation_and_deadline_still_settle_a_task_with_an_open_conflict(self):
+        for terminal in ("cancelled", "timed_out"):
+            with self.subTest(terminal=terminal):
+                self.get_override = None
+                graph = self.graph(terminal)
+                task = self.crash(graph, "after_confirmation")
+                conflict = self.changed_receipt(task, terminal)
+                if terminal == "cancelled":
+                    self.rt.cancel(task)
+                else:
+                    with self.rt.db:
+                        self.rt.db.execute("UPDATE task_controls SET deadline_at=0 WHERE task_id=?", (task,))
+                self.requests.clear()
+                self.assertEqual(self.rt.run(task)["state"], terminal)
+                self.assertEqual(self.rt.run(task)["state"], terminal)
+                self.assertEqual(history(self.root, task, 0)["open_conflict"]["check_id"], conflict["check_id"])
+                self.assertEqual(self.requests, [])
+
+    def test_bound_descendant_cannot_resume_through_a_disputed_shared_ancestor(self):
+        nodes = []
+        for name, parents in (("origin", []), ("left", ["origin"]), ("right", ["origin"]), ("leaf", ["left", "right"])):
+            nodes.append({"id": name, "source": json.dumps({"url": self.origin + "/operations",
+                          "payload": {"name": name, "amount": 1}}), "depends_on": parents,
+                          "recipe": ["http_write"], "rules": [{"kind": "file"}]})
+        graph = self.graphs.submit("diamond", {"nodes": nodes})
+        for node in nodes[:3]:
+            self.assertEqual(self.graphs.execute_node(graph, node, node["source"], 3)[0], "succeeded")
+        last = nodes[-1]
+        leaf = self.rt.submit(f"workflow:{graph}:node:leaf", last["source"], last["recipe"], last["rules"],
+                              workflow=(graph, "leaf"))
+        ancestor = self.graphs.status(graph)["nodes"][0]["task_id"]
+        self.changed_receipt(ancestor, "origin")
+        self.requests.clear()
+        with self.assertRaisesRegex(RuntimeError, ancestor):
+            self.rt.run(leaf)
+        self.assertEqual(self.rt.status(leaf)["attempts"], 0)
+        blocked = self.graphs.run(graph)
+        self.assertEqual(blocked["nodes"][-1]["state"], "blocked")
+        self.assertEqual(self.requests, [])
+        self.get_override = None
+        reconcile(self.rt, ancestor, 0)
+        self.assertTrue(self.graphs.run(graph)["passed"])
+        self.assertEqual([self.value(n["id"]) for n in nodes], [1, 1, 1, 1])
+
+    def test_conflict_between_scheduling_and_binding_blocks_only_the_dependent(self):
+        nodes = [{"id": name, "source": json.dumps({"url": self.origin + "/operations",
+                  "payload": {"name": name, "amount": 1}}), "recipe": ["http_write"], "rules": [{"kind": "file"}]}
+                 for name in ("upstream", "dependent", "independent")]
+        nodes[1]["depends_on"] = ["upstream"]
+        graph = self.graphs.submit("admission-race", {"nodes": nodes})
+        self.graphs.execute_node(graph, nodes[0], nodes[0]["source"], 3)
+        upstream = self.graphs.status(graph)["nodes"][0]["task_id"]
+        with self.rt.db:
+            # A pre-upgrade graph has its immutable plan and existing task bindings.
+            self.rt.db.execute("DELETE FROM workflow_dependency_edges")
+            self.rt.db.execute("DELETE FROM workflow_dependency_index")
+        submit = Runtime.submit
+
+        def before_bind(runtime, *args, **kwargs):
+            if kwargs["workflow"][1] == "dependent":
+                receipt = json.loads(runtime.db.execute(
+                    "SELECT receipt FROM external_effects WHERE task_id=?", (upstream,)).fetchone()[0])
+                self.get_override = (200, {**receipt, "result": {"value": 77}})
+                self.assertEqual(reconcile(runtime, upstream, 0)["outcome"], "conflict")
+                self.get_override = None
+            return submit(runtime, *args, **kwargs)
+
+        with patch.object(Runtime, "submit", before_bind):
+            held = self.graphs.run(graph, workers=1)
+        self.assertFalse(held["cancel_requested"])
+        self.assertEqual([n["state"] for n in held["nodes"]], ["succeeded", "blocked", "succeeded"])
+        self.assertIsNone(held["nodes"][1]["task_id"])
+        self.assertFalse(self.rt.db.execute("SELECT 1 FROM workflow_node_admissions WHERE node_id='dependent'").fetchone())
+        self.assertEqual((self.value("dependent"), self.value("independent")), (0, 1))
+        reconcile(self.rt, upstream, 0)
+        self.assertTrue(self.graphs.run(graph)["passed"])
 
     def test_recover_applied_write_with_single_task_and_workflow_call(self):
         for boundary in ("after_gateway", "after_confirmation"):

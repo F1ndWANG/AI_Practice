@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -230,6 +231,61 @@ class OperatorReceiptTests(unittest.TestCase):
         self.assertEqual([r[0] for r in self.requests], ["GET"] * 3)
         self.assertEqual(self.rt.status(key)["calls"], 1)
 
+    def test_failed_confirmation_transaction_keeps_conflict_open(self):
+        key = self.unresolved("rollback")
+        operation = external_effects.operation_key(key, 0)
+        receipt = effect_service.apply(self.receiver, operation, external_effects.encode({"name": "rollback", "amount": 1}))
+        reconcile(self.rt, key, 0)
+        self.override = (200, {**receipt, "result": {"value": 9}})
+        conflict = reconcile(self.rt, key, 0)
+        self.override = None
+        self.rt.db.execute("CREATE TRIGGER reject_confirmation BEFORE INSERT ON external_receipt_checks "
+                           "WHEN NEW.outcome='confirmed' BEGIN SELECT RAISE(ABORT, 'storage failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            reconcile(self.rt, key, 0)
+        self.assertEqual(history(self.root, key, 0)["open_conflict"]["check_id"], conflict["check_id"])
+        self.assertEqual(runtime_health.inspect(self.root)["external_effects"]["conflicts"]["open"], 1)
+        self.rt.db.execute("DROP TRIGGER reject_confirmation")
+        self.assertIsNone(reconcile(self.rt, key, 0)["open_conflict_check_id"])
+
+    def test_rechecking_a_receipt_does_not_reclassify_an_unrelated_failure(self):
+        key = self.rt.submit("budget", self.source("budget"), ["http_write", "copy"], [{"kind": "file"}],
+                             limits={"max_calls": 1})
+        self.assertEqual(self.rt.run(key)["state"], "failed")
+        before = self.rt.status(key)
+        self.assertIn("budget exhausted", before["error"])
+        self.assertEqual(before["retryable"], 0)
+        self.assertEqual(reconcile(self.rt, key, 0)["outcome"], "confirmed")
+        self.assertEqual(self.rt.status(key), before)
+
+    def test_conflict_while_reading_parent_artifact_blocks_only_its_consumer(self):
+        graphs = Workflows(self.rt)
+        nodes = [{"id": "writer", "source": self.source("writer"), "recipe": ["http_write"]},
+                 {"id": "consumer", "inputs": [{"node": "writer"}], "recipe": ["copy"]},
+                 {"id": "sibling", "source": "independent input", "recipe": ["copy"]}]
+        for node in nodes:
+            node["rules"] = [{"kind": "file"}]
+        graph = graphs.submit("read-race", {"nodes": nodes})
+        self.assertEqual(graphs.execute_node(graph, nodes[0], nodes[0]["source"], 3)[0], "succeeded")
+        task = graphs.status(graph)["nodes"][0]["task_id"]
+        source = graphs.source
+
+        def read_after_conflict(node, completed):
+            if node["id"] == "consumer":
+                receipt = json.loads(self.rt.db.execute("SELECT receipt FROM external_effects").fetchone()[0])
+                self.override = (200, {**receipt, "result": {"value": 55}})
+                self.assertEqual(reconcile(self.rt, task, 0)["outcome"], "conflict")
+                self.override = None
+            return source(node, completed)
+
+        with patch.object(graphs, "source", read_after_conflict):
+            result = graphs.run(graph, workers=1)
+        self.assertFalse(result["cancel_requested"])
+        self.assertEqual([n["state"] for n in result["nodes"]], ["succeeded", "blocked", "succeeded"])
+        self.assertIsNone(result["nodes"][1]["task_id"])
+        self.assertIsNone(reconcile(self.rt, task, 0)["open_conflict_check_id"])
+        self.assertTrue(graphs.run(graph)["passed"])
+
     def test_history_is_bounded_and_does_not_migrate_old_databases(self):
         key = self.unresolved("history")
         operation = external_effects.operation_key(key, 0)
@@ -273,6 +329,49 @@ class OperatorReceiptTests(unittest.TestCase):
 
 
 class ReceiptHealthTests(unittest.TestCase):
+    def test_prior_audit_is_read_without_migration_and_conflicts_survive_the_history_limit(self):
+        with tempfile.TemporaryDirectory() as root, closing(durable.Runtime(root)) as rt:
+            keys = [f"{n:064x}" for n in range(8)]
+            operations = [external_effects.operation_key(key, 0) for key in keys]
+            with rt.db:
+                rt.db.execute("DROP TABLE external_receipt_checks")
+                rt.db.execute("CREATE TABLE external_receipt_checks (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                              "operation TEXT,observed_at REAL,task_state TEXT,effect_state TEXT,outcome TEXT,"
+                              "reason TEXT,receipt_sha256 TEXT,traceparent TEXT)")
+                insert = ("INSERT INTO external_receipt_checks(operation,observed_at,task_state,effect_state,outcome,"
+                          "reason,traceparent) VALUES (?,?,'succeeded','confirmed',?,?,'historical')")
+                for key, op in zip(keys, operations):
+                    rt.db.execute("INSERT INTO tasks(id,spec,state) VALUES (?,?,'succeeded')",
+                                  (key, '{"recipe":["http_write"]}'))
+                    rt.db.execute("INSERT INTO external_effects VALUES (?,0,?,'digest','confirmed','{}')", (key, op))
+                    rt.db.execute(insert, (op, 100, "conflict", "receipt_changed"))
+                # Repeated conflicts count once. Later observations deliberately have older wall times.
+                last = rt.db.execute(insert, (operations[0], 90, "conflict", "service_conflict")).lastrowid
+                rt.db.execute(insert, (operations[-1], 80, "confirmed", None))
+                rt.db.executemany(insert, [(operations[0], 70, "not_found", "http_404")] * 105)
+            report = runtime_health.inspect(root)
+            active = report["external_effects"]["conflicts"]
+            self.assertEqual(active["open"], 7)
+            self.assertEqual([row["task_id"] for row in active["sample"]], keys[1:6])
+            metrics = health_metrics.render(report)
+            self.assertIn('agent_runtime_issues{kind="open_receipt_conflicts"} 7', metrics)
+            self.assertNotIn(keys[0], metrics)
+            old = history(root, keys[0], 0)
+            self.assertEqual(len(old["observations"]), 100)
+            self.assertTrue(all(row["outcome"] == "not_found" for row in old["observations"]))
+            self.assertEqual((old["open_conflict"]["check_id"], old["open_conflict"]["source"]), (last, "operator"))
+            self.assertNotIn("source", [r["name"] for r in rt.db.execute("PRAGMA table_info(external_receipt_checks)")])
+
+            def reopen(_):
+                with closing(durable.Runtime(root)) as opened:
+                    return opened.status(keys[0])["external_operations"][0]["open_conflict_check_id"]
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                self.assertEqual(list(pool.map(reopen, range(4))), [last] * 4)
+            self.assertEqual(history(root, keys[0], 0), old)
+            self.assertEqual([row[0] for row in rt.db.execute("SELECT DISTINCT source FROM external_receipt_checks")],
+                             ["operator"])
+
     def test_bounded_stopped_sample_and_old_read_only_database(self):
         with tempfile.TemporaryDirectory() as directory:
             rt = durable.Runtime(directory)
@@ -291,6 +390,11 @@ class ReceiptHealthTests(unittest.TestCase):
             metrics = health_metrics.render(report)
             self.assertIn('agent_runtime_issues{kind="unconfirmed_stopped_effects"} 8', metrics)
             self.assertNotIn(f"{0:064x}", metrics)
+            with rt.db:
+                rt.db.execute("DROP TABLE external_receipt_checks")
+            pre_audit = runtime_health.inspect(directory)
+            self.assertIsNone(pre_audit["external_effects"]["conflicts"])
+            self.assertNotIn("open_receipt_conflicts", health_metrics.render(pre_audit))
             with rt.db:
                 rt.db.execute("DROP TABLE external_effects")
             old = runtime_health.inspect(directory)

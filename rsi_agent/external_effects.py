@@ -10,6 +10,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from .live_verifier import NoRedirect, origin
 from .execution_control import json_process
+from .receipt_evidence import record_check, require_clear_receipts
 from .runtime_traces import traceparent
 
 
@@ -19,6 +20,8 @@ class GatewayError(RuntimeError):
 
 class ReceiptConflict(ValueError):
     """The service explicitly rejected the operation key or request digest."""
+
+    check_id = None
 
 
 def encode(value):
@@ -123,6 +126,7 @@ def execute(runtime, task_id, index, request, limits, check=None):
         else:
             if old["operation"] != operation or old["request_sha256"] != digest:
                 raise ValueError("External operation key or payload changed")
+            require_clear_receipts(runtime.db, task_id)
             if old["state"] == "confirmed":
                 try:
                     cached = json.loads(old["receipt"])
@@ -135,8 +139,9 @@ def execute(runtime, task_id, index, request, limits, check=None):
                 raise ValueError("Unknown external operation state")
             seq = runtime.event(task_id, "external_lookup_started", details)
             mode, span = "lookup", f"lookup:{seq}"
+    context = traceparent(task_id, span)
     try:
-        result = run_gateway(payload, mode, traceparent(task_id, span), deadline, check)
+        result = run_gateway(payload, mode, context, deadline, check)
         if result is None:  # Only a GET with HTTP 404 reaches this branch.
             with runtime.db:
                 runtime.event(task_id, "external_lookup_absent", details)
@@ -144,17 +149,23 @@ def execute(runtime, task_id, index, request, limits, check=None):
                 runtime.db.execute("BEGIN IMMEDIATE")
                 remaining_time(deadline, limits["timeout_seconds"])
                 seq = runtime.reserve_tool_call(task_id, index, "http_write", limits["max_calls"])
-            result = run_gateway(payload, "write", traceparent(task_id, f"tool:{seq}"), deadline, check)
+            context = traceparent(task_id, f"tool:{seq}")
+            result = run_gateway(payload, "write", context, deadline, check)
         source, receipt = result
         with runtime.db:
             runtime.db.execute(
                 "UPDATE external_effects SET state='confirmed',receipt=? WHERE task_id=? AND step=?",
                 (encode(receipt).decode(), task_id, index))
             runtime.event(task_id, "external_confirmed", {**details, "source": source})
-    except Exception:
+    except Exception as error:
         with runtime.db:
             runtime.db.execute("UPDATE external_effects SET state='uncertain' WHERE task_id=? AND step=?",
                                (task_id, index))
+            if isinstance(error, ReceiptConflict):
+                task_state = runtime.db.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+                error.check_id = record_check(runtime.db, operation, time.time(), task_state, "uncertain",
+                                              "conflict", "service_conflict", None, context, "execution")
+                details["receipt_check_id"] = error.check_id
             runtime.event(task_id, "external_uncertain", details)
         raise
     return receipt

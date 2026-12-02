@@ -258,9 +258,23 @@ python -m rsi_agent.durable runs/external reconcile TASK_ID --step 0 --history
 | `inconclusive` | 超时、服务不可用或回执不满足协议。本次记录包含原因。 |
 | `conflict` | 服务明确返回冲突，或新回执与已有确认记录矛盾。保留原始确认回执以供核查。 |
 
-核对记录独立保存，任务终态、检查点、执行次数、工具额度与端到端耗时都沿用原执行记录。`--history` 以只读方式打开本地数据库，按记录序号倒序列出最近 100 次核对，包括核对时间、观察结果、回执摘要和可与服务端日志对照的 `traceparent`。确认成功或读取历史的退出码为 0，未找到、无法判断或冲突为 1，参数、权限、并发或本地存储错误为 2。
+核对记录独立保存，任务终态、检查点、执行次数、工具额度与端到端耗时都沿用原执行记录。`--history` 以只读方式打开本地数据库，按记录序号倒序列出最近 100 条观察，给出时间、结果、回执摘要和可与服务端日志对照的 `traceparent`。`source=operator` 表示操作者发起的 GET，`source=execution` 表示执行网关收到 HTTP 409。确认成功或读取历史的退出码为 0，未找到、无法判断或冲突为 1，参数、权限、并发或本地存储错误为 2。
 
 健康报告的 `external_effects.unconfirmed_stopped` 给出已取消或超时任务中仍处于 `intent` 或 `uncertain` 的操作数，`sample` 最多列出五个任务及步骤供定位。Prometheus 的 `agent_runtime_issues{kind="unconfirmed_stopped_effects"}` 提供相同计数。
+
+### 回执冲突如何阻止错误恢复
+
+服务端返回 HTTP 409，或再次查询同一操作得到与本地已确认回执不同的业务结果时，该操作进入待核查状态。若随后收到 404、响应超时或回执无效，冲突继续生效。只有同一操作的新 GET 返回匹配的成功回执才能解除冲突。已有本地成功回执时，还会核对规范化后的完整回执内容。
+
+| 操作者要查的内容 | 入口 |
+| --- | --- |
+| 当前有多少操作存在冲突 | `runtime_health --check` 的 `external_effects.conflicts.open`，以及 Prometheus 的 `agent_runtime_issues{kind="open_receipt_conflicts"}`。每个操作只计一次。 |
+| 哪个步骤需要核查 | 健康报告给出最多五个示例。`durable ROOT status` 列出的各任务步骤带有 `open_conflict_check_id`。 |
+| 哪次观察造成当前阻塞 | `durable ROOT reconcile TASK_ID --step N --history` 的 `open_conflict` 给出原始记录序号、原因和追踪标识，即使该记录已在最近 100 条之外。 |
+
+恢复前，Runtime 会核查任务自身和工作流上游的回执。发现未解决的冲突时会给出任务、步骤和记录序号，本次阻塞不占用工具额度或执行尝试。工作流还会在登记下游任务的同一事务中检查直接和间接依赖，无关分支可继续执行。独立核对得到匹配回执后，可用原任务 ID 或工作流 ID 再次恢复。原有截止时间、调用额度和最大尝试次数继续生效。
+
+告警按已提交的观察序号判断先后，系统时间回拨也能保留正确顺序。旧版独立核对历史可直接用于判定，尚无观察表的旧数据库在健康报告中显示 `conflicts=null`。执行期间的 409 从升级后的 Worker 开始记录。在途或已经完成的外部写入仍需按业务回执核查。
 
 ### 动态网页验证
 
@@ -403,7 +417,7 @@ python -m rsi_agent.runtime_health runs/graph --check
 
 队列的 eligible、backoff、quarantined 三项互斥，合计为 total；eligible 仅表示可进入轮询，不代表进程锁可用。expired 是独立维度，可能与退避或隔离重叠。预算统计包括已完成工作流的累计额度，unfinished_at_limit 单独指出未完成图到达上限的数量；最后一个在途工具也可能刚好用满额度，因此该数值本身不触发告警。Token 和成本只统计已有账本中的已知值，同时报告覆盖率；缺失记录或未知值不会作为零计入，空集合的覆盖率为 null。
 
-`--check` 在存在隔离图、已过期未完成图、可轮询工作缺少已登记 Worker 的新鲜心跳、工作流或节点停滞超限，或已取消、超时任务仍有未确认的外部操作时返回 1。正常返回 0，参数无效或数据库不可读取返回 2。历史任务失败单独计数。没有 Worker 心跳记录时，`worker_liveness` 为 `unknown`。活跃执行时间不包含停机等待，端到端延迟和验证器误判率使用带独立标签的 runtime_metrics/runtime_export 评测链路。
+`--check` 在存在隔离图、已过期未完成图、可轮询工作缺少已登记 Worker 的新鲜心跳、工作流或节点停滞超限、已取消或超时任务仍有未确认的写入，或任意任务存在回执冲突时返回 1。正常返回 0，参数无效或数据库不可读取返回 2。历史任务失败单独计数。没有 Worker 心跳记录时，`worker_liveness` 为 `unknown`。活跃执行时间不包含停机等待，端到端延迟和验证器误判率使用带独立标签的 runtime_metrics/runtime_export 评测链路。
 
 ### 工作流进展
 

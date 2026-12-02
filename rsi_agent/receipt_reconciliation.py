@@ -10,6 +10,7 @@ from .durable import DEFAULTS, read_snapshot, validate_task_id
 from .external_effects import (GatewayError, ReceiptConflict, bind_target, check_origin, checked_receipt, encode,
                                operation_key, prepare_request, run_gateway)
 from .governance import artifact
+from .receipt_evidence import OPEN_CONFLICT, has_source_column, record_check
 from .runtime_traces import traceparent
 
 
@@ -119,13 +120,14 @@ def reconcile(runtime, key, step):
                                    (remote_bytes.decode(), operation))
                 state = "confirmed"
             task_state = runtime.db.execute("SELECT state FROM tasks WHERE id=?", (key,)).fetchone()[0]
-            check_id = runtime.db.execute(
-                "INSERT INTO external_receipt_checks(operation,observed_at,task_state,effect_state,outcome,reason,"
-                "receipt_sha256,traceparent) VALUES (?,?,?,?,?,?,?,?)",
-                (operation, observed_at, task_state, state, outcome, reason, receipt_hash, context)).lastrowid
+            check_id = record_check(runtime.db, operation, observed_at, task_state, state, outcome, reason,
+                                    receipt_hash, context, "operator")
+            open_check = runtime.db.execute("SELECT c.seq FROM external_effects e JOIN " + OPEN_CONFLICT +
+                                            " WHERE e.operation=?", (operation,)).fetchone()
         return {"kind": "external_receipt_check", "task_id": key, "step": step, "operation": operation,
                 "check_id": check_id, "observed_at": observed_at, "task_state": task_state, "effect_state": state,
-                "outcome": outcome, "reason": reason, "receipt_sha256": receipt_hash, "traceparent": context}
+                "outcome": outcome, "reason": reason, "receipt_sha256": receipt_hash, "traceparent": context,
+                "source": "operator", "open_conflict_check_id": open_check["seq"] if open_check else None}
 
 
 def history(root, key, step):
@@ -138,11 +140,17 @@ def history(root, key, step):
                 "SELECT 1 FROM external_effects WHERE task_id=? AND step=? AND operation=?",
                 (key, step, operation)).fetchone():
             raise ValueError("No recorded external operation for this task and step")
-        observations = []
+        observations, open_conflict = [], None
         if "external_receipt_checks" in tables:
-            rows = db.execute("SELECT seq AS check_id,observed_at,task_state,effect_state,outcome,reason,"
-                              "receipt_sha256,traceparent FROM external_receipt_checks WHERE operation=? "
-                              "ORDER BY seq DESC LIMIT 100", (operation,))
+            source = "c.source" if has_source_column(db) else "'operator'"
+            fields = ("SELECT c.seq AS check_id,c.observed_at,c.task_state,c.effect_state,c.outcome,c.reason,"
+                      f"c.receipt_sha256,c.traceparent,{source} AS source ")
+            rows = db.execute(fields + "FROM external_receipt_checks c WHERE c.operation=? "
+                              "ORDER BY c.seq DESC LIMIT 100", (operation,))
             observations = [dict(row) for row in rows]
+            conflict = db.execute(fields + "FROM external_effects e JOIN " + OPEN_CONFLICT +
+                                  " WHERE e.operation=?", (operation,)).fetchone()
+            if conflict:
+                open_conflict = dict(conflict)
     return {"kind": "external_receipt_history", "task_id": key, "step": step,
-            "operation": operation, "observations": observations}
+            "operation": operation, "observations": observations, "open_conflict": open_conflict}

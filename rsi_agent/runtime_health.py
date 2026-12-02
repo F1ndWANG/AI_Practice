@@ -8,6 +8,7 @@ import sys
 import time
 
 from .durable import read_snapshot
+from .receipt_evidence import OPEN_CONFLICT
 from .workflow_progress import summarize_node_progress, summarize_progress
 from .workflow_worker import QUEUED
 
@@ -27,7 +28,14 @@ def _external_effects(db, tables):
     count = db.execute("SELECT count(*)" + stopped).fetchone()[0]
     rows = db.execute("SELECT e.task_id,e.step,t.state AS task_state,e.state AS effect_state" + stopped +
                       " ORDER BY e.task_id,e.step LIMIT 5")
-    return {"unconfirmed_stopped": count, "sample": [dict(row) for row in rows]}
+    result = {"unconfirmed_stopped": count, "sample": [dict(row) for row in rows], "conflicts": None}
+    if "external_receipt_checks" in tables:
+        active = " FROM external_effects e JOIN " + OPEN_CONFLICT
+        count = db.execute("SELECT count(*)" + active).fetchone()[0]
+        sample = db.execute("SELECT e.task_id,e.step,c.seq AS check_id,c.reason,c.observed_at" + active +
+                            " ORDER BY c.seq LIMIT 5")
+        result["conflicts"] = {"open": count, "sample": [dict(row) for row in sample]}
+    return result
 
 
 def _snapshot(db, stall_after_seconds, node_stall_after_seconds):
@@ -84,6 +92,8 @@ def _snapshot(db, stall_after_seconds, node_stall_after_seconds):
     issues = []
     if effects and effects["unconfirmed_stopped"]:
         issues.append({"kind": "unconfirmed_stopped_effects", "count": effects["unconfirmed_stopped"]})
+    if effects and effects["conflicts"] and effects["conflicts"]["open"]:
+        issues.append({"kind": "open_receipt_conflicts", "count": effects["conflicts"]["open"]})
     if progress and progress["stalled"]:
         issues.append({"kind": "stalled_workflows", "count": progress["stalled"]})
     if node_progress and node_progress["stalled"]:
@@ -115,7 +125,7 @@ def _snapshot(db, stall_after_seconds, node_stall_after_seconds):
                           "queue": queue, "budgets": budgets, "progress": progress, "node_progress": node_progress},
             "capabilities": {name: name in tables for name in
                              ("usage", "workflow_faults", "workflow_deadlines", "workflow_budgets", "workflow_workers",
-                              "workflow_starts", "workflow_node_admissions", "external_effects")}}
+                              "workflow_starts", "workflow_node_admissions", "external_effects", "external_receipt_checks")}}
 
 
 def inspect(root, *, stall_after_seconds=None, node_stall_after_seconds=None):

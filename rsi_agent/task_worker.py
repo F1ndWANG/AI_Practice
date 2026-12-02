@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .durable import Runtime
 from .execution_control import TaskCancelled, TaskDeadlineExceeded
+from .receipt_evidence import OpenReceiptConflict
 
 
 def drain(runtime, *, max_attempts=3, retry_delay=0.25):
@@ -18,7 +19,10 @@ def drain(runtime, *, max_attempts=3, retry_delay=0.25):
     results = []
     for item in runtime.status():
         if item["state"] not in {"succeeded", "rejected", "cancelled", "timed_out"}:
-            results.append(run_one(runtime, item["id"], max_attempts=max_attempts, retry_delay=retry_delay))
+            try:
+                results.append(run_one(runtime, item["id"], max_attempts=max_attempts, retry_delay=retry_delay))
+            except OpenReceiptConflict as error:
+                results.append({**runtime.status(item["id"]), "blocked_reason": str(error)})
     return {"tasks": results, "passed": all(row["state"] == "succeeded" for row in results)}
 
 
