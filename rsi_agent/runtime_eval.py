@@ -3,42 +3,49 @@
 import argparse
 import hashlib
 import json
-import math
+from contextlib import closing
 from pathlib import Path
 
-from .durable import Runtime
-from .runtime_metrics import summarize
-from .runtime_planning import export_record
+from .durable import Runtime, read_snapshot
+from .runtime_export import collect, staged_report, validate_tool_cost, write_report
 
 
 def evaluate(output, tool_cost=None):
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=False)
-    runtime = Runtime(output / "runtime")
-    rows = []
-    try:
-        for index in range(8):
-            expected = "apple\npear\n"
-            # Include deliberately incorrect tools and permissive verifier controls.
-            correct = index % 4 < 2
-            recipe = ["normalize", "sort_normalized"] if correct else ["copy"]
-            rules = [{"kind": "text", "expected": expected}] if index % 4 != 3 else [{"kind": "file"}]
-            key = runtime.submit(f"task-{index}", "Pear\napple\nPear\n", recipe, rules)
-            if correct and index >= 4:
+    validate_tool_cost(tool_cost)
+    with staged_report(output) as staged:
+        return _evaluate(staged, tool_cost)
+
+
+def _evaluate(output, tool_cost):
+    root = output / "runtime"
+    expected = "apple\npear\n"
+    expected_hash = hashlib.sha256(expected.encode()).digest()
+    recipe, wrong = ["normalize", "sort_normalized"], ["copy"]
+    exact = {"kind": "text", "expected": expected}
+    weak = {"kind": "file"}
+    cases = [
+        (recipe, exact, None), (recipe, exact, None), (wrong, exact, None), (wrong, weak, None),
+        (recipe, exact, "resume"), (recipe, exact, "resume"), (wrong, exact, None), (wrong, weak, None),
+        (recipe, exact, "capacity_failure"), (recipe, {"kind": "text", "expected": "incorrect reference"}, None),
+    ]
+    labels = {}
+    with closing(Runtime(root)) as runtime:
+        for index, (tools, rule, fault) in enumerate(cases):
+            key = runtime.submit(f"task-{index}", "Pear\napple\nPear\n", tools, [rule], limits={"concurrency": 1})
+            if fault == "resume":
                 runtime.run(key, interrupt_after=1)
-            result = runtime.run(key)
-            artifact = output / "runtime" / key / f"checkpoint-{result['next_step']}" / "output.txt"
-            success = artifact.is_file() and hashlib.sha256(artifact.read_bytes()).hexdigest() == hashlib.sha256(expected.encode()).hexdigest()
-            record = export_record(runtime, key, success=success)
-            record["cost"] = result["calls"] * tool_cost if tool_cost is not None else None
-            rows.append(record)
-    finally:
-        runtime.close()
-    report = summarize(rows)
+            if fault == "capacity_failure":
+                with runtime.tool_slot(1):
+                    result = runtime.run(key)
+            else:
+                result = runtime.run(key)
+            artifact = root / key / f"checkpoint-{result['next_step']}" / "output.txt"
+            labels[key] = artifact.is_file() and hashlib.sha256(artifact.read_bytes()).digest() == expected_hash
+    with read_snapshot(root) as db:
+        rows, report = collect(db, labels, tool_cost)
     report["scope"] = "local_allowlisted_tools_with_intentional_verifier_controls"
     report["latency_scope"] = "submission_to_terminal_event_including_recovery_downtime"
-    (output / "records.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    write_report(output, rows, report)
     return report
 
 
@@ -47,9 +54,10 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--tool-cost", type=float, help="Declared price per tool attempt, in your chosen currency")
     args = parser.parse_args()
-    if args.tool_cost is not None and (args.tool_cost < 0 or not math.isfinite(args.tool_cost)):
-        parser.error("Tool cost must be finite and nonnegative")
-    print(json.dumps(evaluate(args.output, args.tool_cost), indent=2))
+    try:
+        print(json.dumps(evaluate(args.output, args.tool_cost), indent=2, allow_nan=False))
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"Runtime evaluation failed: {error}\n")
 
 
 if __name__ == "__main__":
