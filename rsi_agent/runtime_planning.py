@@ -6,6 +6,7 @@ import math
 import time
 
 from .durable import canonical
+from .evaluation_records import export_record  # Public single-task export entry point.
 from .governance import GovernedMemory
 from .runtime import HINTS, POLICIES, Task, model_recipe
 
@@ -75,37 +76,3 @@ def submit(runtime, key, source, family, rules, *, model=None, limits=None, toke
         submitted = runtime.submit(key, source, decision["recipe"], rules,
                                    limits=limits, memory_subject=subject, usage=decision)
         return submitted
-
-
-def export_record(runtime, task_id, *, success):
-    if runtime.db.in_transaction:
-        return _export_record(runtime, task_id, success=success)
-    with runtime.db:
-        runtime.db.execute("BEGIN")
-        return _export_record(runtime, task_id, success=success)
-
-
-def _export_record(runtime, task_id, *, success):
-    if type(success) is not bool:
-        raise ValueError("An independent boolean success label is required")
-    task = runtime.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-    if task is None or task["state"] not in {"succeeded", "rejected", "failed", "cancelled", "timed_out"}:
-        raise ValueError("Only terminal task attempts can be exported")
-    first = runtime.db.execute(
-        "SELECT min(timestamp) FROM events WHERE task_id=? AND kind='submitted'", (task_id,)).fetchone()[0]
-    last = runtime.db.execute(
-        "SELECT max(timestamp) FROM events WHERE task_id=?", (task_id,)).fetchone()[0]
-    usage = runtime.db.execute("SELECT * FROM usage WHERE task_id=?", (task_id,)).fetchone()
-    if usage:
-        first = min(first, json.loads(usage["evidence"]).get("started_at", first))
-    if task["verification"] is None:
-        verdict = None
-    else:
-        verdict = all(check["passed"] for check in json.loads(task["verification"]))
-    control = runtime.db.execute("SELECT attempts FROM task_controls WHERE task_id=?", (task_id,)).fetchone()
-    return {"task_id": task_id, "success": success, "state": task["state"],
-            "attempts": control["attempts"] if control else None, "verifier_passed": verdict,
-            "tool_calls": task["calls"], "seconds": max(0, last - first),
-            "active_seconds": task["seconds"], "recoveries": task["recoveries"],
-            "tokens": usage["tokens"] if usage else (None if "memory_subject" in json.loads(task["spec"]) else 0), "cost": usage["cost"] if usage else None,
-            "latency_scope": "submission_to_last_terminal_event_including_recovery_downtime"}

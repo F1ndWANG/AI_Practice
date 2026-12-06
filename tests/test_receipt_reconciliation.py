@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from rsi_agent import durable, effect_service, external_effects, health_metrics, runtime_health
 from rsi_agent.receipt_reconciliation import history, reconcile
+from rsi_agent.runtime_export import export
 from rsi_agent.runtime_planning import export_record
 from rsi_agent.runtime_traces import build
 from rsi_agent.workflows import Workflows
@@ -92,6 +93,44 @@ class OperatorReceiptTests(unittest.TestCase):
     def cli(self, key, *args, root=None):
         return subprocess.run([sys.executable, "-m", "rsi_agent.durable", str(root or self.root),
                                "reconcile", key, *args], capture_output=True, text=True, timeout=12)
+
+    def test_report_reads_receipt_conflicts_labels_and_population_at_one_point(self):
+        keys, labels = [], {}
+        for name in ("first", "second"):
+            key = self.rt.submit(name, self.source(name), ["http_write"], [{"kind": "file"}])
+            self.assertEqual(self.rt.run(key)["state"], "succeeded")
+            keys.append(key)
+            with closing(sqlite3.connect(self.receiver)) as db:
+                labels[key] = db.execute("SELECT value FROM counters WHERE name=?", (name,)).fetchone()[0] == 1
+        receipt = json.loads(self.rt.db.execute("SELECT receipt FROM external_effects WHERE task_id=?", (keys[1],)).fetchone()[0])
+        self.override = (200, {**receipt, "result": {"name": "second", "value": 7}})
+
+        def after_first(snapshot, key, *, success):
+            self.assertEqual(snapshot.db.execute("PRAGMA query_only").fetchone()[0], 1)
+            row = export_record(snapshot, key, success=success)
+            if key == keys[0]:
+                self.assertEqual(reconcile(self.rt, keys[1], 0)["outcome"], "conflict")
+                self.rt.cancel(self.rt.submit("unlabeled", "new task", ["copy"], [{"kind": "file"}]))
+            return row
+
+        prefix = self.root.parent
+        with patch("rsi_agent.runtime_export.export_record", side_effect=after_first):
+            before = export(self.root, labels, prefix / "before")
+        during = export(self.root, labels, prefix / "during")
+        self.assertEqual((before["receipt_conflicts"]["open_operations"], before["population"]["terminal_tasks"]), (0, 2))
+        self.assertEqual((during["receipt_conflicts"]["open_operations"], during["population"]["terminal_tasks"]), (1, 3))
+        self.assertEqual(during["receipt_conflicts"]["labeled_successes"], 1)
+        self.assertEqual(during["population"]["label_coverage"], 2/3)
+        self.override = (404, {})
+        self.assertEqual(reconcile(self.rt, keys[1], 0)["outcome"], "not_found")
+        self.assertEqual(export(self.root, labels, prefix / "absent"), during)
+        self.override = None
+        self.assertEqual(reconcile(self.rt, keys[1], 0)["outcome"], "confirmed")
+        after = export(self.root, labels, prefix / "after")
+        self.assertEqual(after["receipt_conflicts"], before["receipt_conflicts"])
+        for field in ("task_success_rate", "verifier_confusion", "p95_end_to_end_seconds", "mean_tool_calls"):
+            self.assertEqual(before[field], during[field])
+            self.assertEqual(during[field], after[field])
 
     def test_reconcile_after_receiver_commits_and_task_is_cancelled_or_times_out(self):
         graphs = Workflows(self.rt)
